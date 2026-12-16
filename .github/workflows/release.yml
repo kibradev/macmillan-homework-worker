@@ -1,0 +1,74 @@
+name: Release Extension
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag name to publish (defaults to package.json version, e.g. v0.2.0)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build and package extension zip
+        run: npm run zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              TAG="v$(node -p "require('./package.json').version")"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          ZIP_FILE="$(ls macmillan-homework-worker-*.zip | head -n 1)"
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+            echo "Extension zip artifact not found!" >&2
+            exit 1
+          fi
+
+          NOTES="$(git tag -l --format='%(contents)' "$TAG" || true)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_FILE" --clobber
+            if [ -n "$NOTES" ]; then
+              gh release edit "$TAG" --title "StudyPilot $TAG" --notes "$NOTES" --latest
+            fi
+          else
+            if [ -n "$NOTES" ]; then
+              gh release create "$TAG" "$ZIP_FILE" --title "StudyPilot $TAG" --notes "$NOTES" --latest
+            else
+              gh release create "$TAG" "$ZIP_FILE" --title "StudyPilot $TAG" --generate-notes --latest
+            fi
+          fi
