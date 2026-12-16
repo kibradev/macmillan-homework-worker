@@ -46,7 +46,8 @@ export const ScannerTab: React.FC<ScannerTabProps> = ({
 }) => {
   const approvedCount = items.filter((i) => i.approved).length;
   const suggestionsCount = items.filter((i) => !!i.suggestion).length;
-  const allApproved = items.length > 0 && items.every((i) => i.approved);
+  const fillableItems = items.filter((i) => Boolean(i.userEditedAnswer));
+  const allApproved = fillableItems.length > 0 && fillableItems.every((i) => i.approved);
 
   return (
     <div className="tab-content">

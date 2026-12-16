@@ -192,8 +192,10 @@ export class GeminiProvider implements AIProvider {
     }
 
     const data = await response.json();
-    const candidateText =
-      data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const parts: Array<{ text?: string; thought?: boolean }> = data.candidates?.[0]?.content?.parts ?? [];
+    // Thinking models (e.g. gemini-2.5-flash) may emit { thought: true, text: '...' } parts before the JSON answer
+    const answerParts = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text!);
+    const candidateText = (answerParts.length > 0 ? answerParts.join('') : parts[0]?.text) || '';
 
     if (!candidateText) {
       throw new Error('Gemini returned an empty response.');

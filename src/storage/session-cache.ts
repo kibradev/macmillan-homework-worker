@@ -40,6 +40,15 @@ export async function saveTabHomeworkCache(
   }
 }
 
+export function normalizeCacheUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return url.split('?')[0].split('#')[0];
+  }
+}
+
 export async function loadTabHomeworkCache(
   tabId: number,
   currentUrl: string
@@ -52,8 +61,8 @@ export async function loadTabHomeworkCache(
     const result = await storage.get([key]);
     const cached: TabHomeworkCache | undefined = result[key];
 
-    // Only restore if from the same page (or same base URL)
-    if (cached && (cached.url === currentUrl || currentUrl.startsWith(cached.url.split('?')[0]))) {
+    // Only restore if from the exact same page URL or exact same origin + pathname (never prefix-match /1 vs /10)
+    if (cached && (cached.url === currentUrl || normalizeCacheUrl(cached.url) === normalizeCacheUrl(currentUrl))) {
       return cached;
     }
   } catch (err) {

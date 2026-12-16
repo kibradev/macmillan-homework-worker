@@ -1,6 +1,6 @@
 {
   "name": "studypilot",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "StudyPilot - AI-Powered Homework Assistant Chrome Extension",
   "private": true,
   "type": "module",
@@ -8,8 +8,9 @@
     "dev": "vite build --watch",
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/core.test.ts tests/macmillan-fixtures.test.ts tests/gemini-fallback.test.ts tests/encoding.test.ts tests/rcf-select.test.ts tests/autopilot.test.ts tests/floating-ui.test.ts tests/series.test.ts tests/next-button.test.ts",
+    "test": "tsx --test tests/core.test.ts tests/macmillan-fixtures.test.ts tests/fill-in-blank.test.ts tests/usability.test.ts tests/gemini-fallback.test.ts tests/encoding.test.ts tests/rcf-select.test.ts tests/autopilot.test.ts tests/floating-ui.test.ts tests/series.test.ts tests/next-button.test.ts",
     "preview": "vite preview",
+    "zip": "npm run build && node scripts/pack.mjs",
     "e2e": "node e2e/macmillan-panel.e2e.mjs"
   },
   "dependencies": {

@@ -103,7 +103,7 @@ export class AnthropicProvider implements AIProvider {
       body: JSON.stringify({
         model: modelId || this.getDefaultModelId(),
         system: AI_SYSTEM_PROMPT,
-        max_tokens: 2048,
+        max_tokens: Math.min(8192, Math.max(2048, questions.length * 350)),
         messages: [{ role: 'user', content: promptText }],
       }),
     });
@@ -115,7 +115,9 @@ export class AnthropicProvider implements AIProvider {
     }
 
     const data = await response.json();
-    const content = data.content?.[0]?.text || '';
+    const blocks: Array<{ type?: string; text?: string }> = Array.isArray(data.content) ? data.content : [];
+    const textBlocks = blocks.filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text!);
+    const content = (textBlocks.length > 0 ? textBlocks.join('') : blocks[0]?.text) || '';
 
     if (!content) {
       throw new Error('Anthropic returned an empty response.');

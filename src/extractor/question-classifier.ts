@@ -22,27 +22,24 @@ export function classifyQuestionType(
     return 'dropdown';
   }
 
-  // 3. Multiple Choice check
+  // 3. Multiple Select (checkbox group) check
+  if (fields.length > 0 && fields.every((f) => f.fieldType === 'checkbox')) {
+    return 'multiple_select';
+  }
+
+  // 4. Multiple Choice check
   if (fields.some((f) => f.fieldType === 'radio') || (options && options.length >= 2)) {
     return 'multiple_choice';
   }
 
-  // 4. Fill in the blank check
-  if (fields.some((f) => f.fieldType === 'input' || f.fieldType === 'textarea')) {
-    // Check if prompt has blank indicators like "___", "....", "[ ]", "( )"
-    if (
-      normalizedPrompt.includes('___') ||
-      normalizedPrompt.includes('...') ||
-      normalizedPrompt.includes('[blank]') ||
-      fields.length >= 1
-    ) {
-      return 'fill_in_the_blank';
-    }
-  }
-
-  // 5. Matching check
+  // 5. Matching check (must run before fill_in_the_blank fallback)
   if (normalizedPrompt.includes('match') && fields.length > 1) {
     return 'matching';
+  }
+
+  // 6. Fill in the blank check
+  if (fields.some((f) => f.fieldType === 'input' || f.fieldType === 'textarea')) {
+    return 'fill_in_the_blank';
   }
 
   return 'unknown';

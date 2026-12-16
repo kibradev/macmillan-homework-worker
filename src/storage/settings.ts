@@ -23,7 +23,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   selectedModels: {
     gemini: 'gemini-2.5-flash-lite',
     openai: 'gpt-4o-mini',
-    anthropic: 'claude-3-5-haiku-latest',
+    anthropic: 'claude-3-5-haiku-20241022',
   },
   saveKeyToSessionOnly: false,
   theme: 'dark',
@@ -40,8 +40,16 @@ function hasChromeStorage(): boolean {
   return typeof chrome !== 'undefined' && !!chrome.storage;
 }
 
+function createDefaultSettings(): UserSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    apiKeys: { ...DEFAULT_SETTINGS.apiKeys },
+    selectedModels: { ...DEFAULT_SETTINGS.selectedModels },
+  };
+}
+
 export async function loadSettings(): Promise<UserSettings> {
-  let settings = { ...DEFAULT_SETTINGS };
+  let settings = createDefaultSettings();
 
   try {
     if (hasChromeStorage()) {
@@ -51,25 +59,23 @@ export async function loadSettings(): Promise<UserSettings> {
       console.log('[StudyPilot Storage] Loaded settings from chrome.storage.local.');
 
       if (localResult[STORAGE_KEY]) {
-        settings = { ...settings, ...localResult[STORAGE_KEY] };
+        const stored = localResult[STORAGE_KEY];
+        settings = {
+          ...settings,
+          ...stored,
+          apiKeys: { ...settings.apiKeys, ...(stored.apiKeys || {}) },
+          selectedModels: { ...settings.selectedModels, ...(stored.selectedModels || {}) },
+        };
       }
-      if (localResult.studypilot_persistent_keys) {
+
+      if (!settings.saveKeyToSessionOnly && localResult.studypilot_persistent_keys) {
         settings.apiKeys = {
           ...settings.apiKeys,
           ...localResult.studypilot_persistent_keys,
         };
       }
 
-      // Check localStorage backup
-      try {
-        const backup = localStorage.getItem('studypilot_backup_keys');
-        if (backup) {
-          const parsed = JSON.parse(backup);
-          settings.apiKeys = { ...settings.apiKeys, ...parsed };
-        }
-      } catch {}
-
-      // 2. Also check session storage if any session-override keys exist
+      // 2. Load session keys (used in session-only mode, or as session overrides)
       if (chrome.storage.session) {
         const sessionResult = await chrome.storage.session.get([SESSION_KEYS_KEY]);
         if (sessionResult[SESSION_KEYS_KEY]) {
@@ -80,15 +86,24 @@ export async function loadSettings(): Promise<UserSettings> {
         }
       }
 
-      // Ensure model defaults to 2.5-flash-lite
-      if (!settings.selectedModels.gemini || settings.selectedModels.gemini === 'gemini-1.5-flash') {
-        settings.selectedModels.gemini = 'gemini-2.5-flash-lite';
+      // Only fill in default model when empty; never overwrite a user's explicit model choice
+      if (!settings.selectedModels.gemini) {
+        settings.selectedModels.gemini = DEFAULT_SETTINGS.selectedModels.gemini;
+      }
+      if (settings.selectedModels.anthropic === 'claude-3-5-haiku-latest') {
+        settings.selectedModels.anthropic = DEFAULT_SETTINGS.selectedModels.anthropic;
       }
     } else {
       // Dev mode fallback
       const local = localStorage.getItem(STORAGE_KEY);
       if (local) {
-        settings = { ...settings, ...JSON.parse(local) };
+        const stored = JSON.parse(local);
+        settings = {
+          ...settings,
+          ...stored,
+          apiKeys: { ...settings.apiKeys, ...(stored.apiKeys || {}) },
+          selectedModels: { ...settings.selectedModels, ...(stored.selectedModels || {}) },
+        };
       }
       const session = sessionStorage.getItem(SESSION_KEYS_KEY);
       if (session) {
@@ -108,17 +123,21 @@ export async function saveSettings(settings: UserSettings): Promise<void> {
   try {
     if (hasChromeStorage()) {
       if (saveKeyToSessionOnly) {
-        // Session-only: clear from local, save to session
+        // Session-only: scrub ALL persistent copies (including legacy localStorage backup), keep keys only in session
         await chrome.storage.local.set({
           [STORAGE_KEY]: { ...restSettings, saveKeyToSessionOnly: true, apiKeys: { gemini: '', openai: '', anthropic: '' } },
         });
+        await chrome.storage.local.remove(['studypilot_persistent_keys']);
+        try {
+          localStorage.removeItem('studypilot_backup_keys');
+        } catch {}
         if (chrome.storage.session) {
           await chrome.storage.session.set({
             [SESSION_KEYS_KEY]: apiKeys,
           });
         }
       } else {
-        // PERMANENT STORAGE: Save keys directly in chrome.storage.local (never lost on reload)
+        // Persistent mode: store in chrome.storage.local only (avoid leaking duplicate copies to localStorage)
         await chrome.storage.local.set({
           [STORAGE_KEY]: {
             ...settings,
@@ -127,9 +146,8 @@ export async function saveSettings(settings: UserSettings): Promise<void> {
           },
           studypilot_persistent_keys: apiKeys,
         });
-        // Backup to localStorage as fail-safe
         try {
-          localStorage.setItem('studypilot_backup_keys', JSON.stringify(apiKeys));
+          localStorage.removeItem('studypilot_backup_keys');
         } catch {}
         if (chrome.storage.session) {
           await chrome.storage.session.remove([SESSION_KEYS_KEY]);
@@ -142,10 +160,11 @@ export async function saveSettings(settings: UserSettings): Promise<void> {
           STORAGE_KEY,
           JSON.stringify({ ...restSettings, saveKeyToSessionOnly: true, apiKeys: { gemini: '', openai: '', anthropic: '' } })
         );
+        localStorage.removeItem('studypilot_backup_keys');
         sessionStorage.setItem(SESSION_KEYS_KEY, JSON.stringify(apiKeys));
       } else {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-        localStorage.setItem('studypilot_backup_keys', JSON.stringify(apiKeys));
+        localStorage.removeItem('studypilot_backup_keys');
         sessionStorage.removeItem(SESSION_KEYS_KEY);
       }
     }

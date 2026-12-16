@@ -133,7 +133,7 @@ export const MACMILLAN_THEME_CSS = `
 .sp-item[data-status="failed"] .sp-mark { color: var(--red); }
 .sp-empty { padding: 16px; font-size: 13px; color: var(--n-700); }
 
-.sp-actions { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--n-100); }
+.sp-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--n-100); }
 .sp-btn {
   flex: 1; padding: 8px 10px; font-weight: 600;
   background: #fff; color: var(--blue-500);
@@ -141,4 +141,21 @@ export const MACMILLAN_THEME_CSS = `
 }
 .sp-btn:hover:not(:disabled) { background: #000; border-color: #000; color: #fff; }
 .sp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.sp-btn-retry { flex-basis: 100%; border-color: var(--red); color: var(--red); }
+.sp-btn-retry:hover:not(:disabled) { background: var(--red); border-color: var(--red); color: #fff; }
+
+/* ---- inline one-step API key setup ---- */
+.sp-keybox {
+  display: grid; gap: 8px; padding: 12px 16px;
+  background: var(--blue-50); border-bottom: 1px solid var(--blue-100);
+}
+.sp-keybox-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--blue-700); }
+.sp-keybox-link { color: var(--blue-500); font-size: 12px; font-weight: 600; text-decoration: underline; }
+.sp-keybox-row { display: flex; gap: 6px; }
+.sp-keybox-input {
+  flex: 1; padding: 6px 8px; font: inherit; font-size: 13px; color: var(--n-900);
+  background: #fff; border: 1px solid var(--n-200); border-radius: 4px;
+}
+.sp-keybox-input:focus { border-color: var(--blue-500); }
+.sp-keybox-save { flex: none; padding: 6px 12px; background: var(--blue-500); color: #fff; }
 `;

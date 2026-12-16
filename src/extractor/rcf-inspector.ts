@@ -13,7 +13,19 @@ import {
  */
 
 /** Interaction types the scanner + filler know how to handle. */
-export const SUPPORTED_RCF_INTERACTIONS = new Set(['dropDown', 'complexDroppable', 'locating', 'typein', 'radioItemSelect', 'checkboxItemSelect', 'ordering', 'markedTextInput', 'itemSentenceBuilder']);
+export const SUPPORTED_RCF_INTERACTIONS = new Set([
+  'dropDown',
+  'complexDroppable',
+  'locating',
+  'typein',
+  'typeinGroup',
+  'hybridTextInput',
+  'radioItemSelect',
+  'checkboxItemSelect',
+  'ordering',
+  'markedTextInput',
+  'itemSentenceBuilder',
+]);
 
 /**
  * Widgets that hold content but are never answered: layout wrappers, the audio player, the glossary box.
@@ -27,6 +39,7 @@ const GAP_RCF_INTERACTIONS = new Set([
   'complexDroppable',
   'locating',
   'typein',
+  'hybridTextInput',
   'markedTextInput',
   'radioItemSelect',
   'checkboxItemSelect',
@@ -91,6 +104,7 @@ export function inspectRcfPage(doc: Document): RcfInspectionReport {
 
   const byType = new Map<string, Element[]>();
   doc.querySelectorAll('[data-rcfinteraction]').forEach((el) => {
+    if (el.classList.contains('example') || el.closest('.example')) return;
     const type = el.getAttribute('data-rcfinteraction') || '(empty)';
     if (!byType.has(type)) byType.set(type, []);
     byType.get(type)!.push(el);
@@ -130,9 +144,22 @@ export function inspectRcfPage(doc: Document): RcfInspectionReport {
   const questionTypes: Record<string, number> = {};
   for (const q of questions) questionTypes[q.type] = (questionTypes[q.type] || 0) + 1;
 
-  const gapsOnPage = interactions
-    .filter((i) => GAP_RCF_INTERACTIONS.has(i.type))
-    .reduce((sum, i) => sum + i.count, 0);
+  const gapsOnPage = interactions.reduce((sum, i) => {
+    if (GAP_RCF_INTERACTIONS.has(i.type)) return sum + i.count;
+    if (i.type === 'typeinGroup') {
+      const groups = byType.get('typeinGroup') ?? [];
+      const innerCount = groups.reduce(
+        (acc, g) =>
+          acc +
+          Array.from(g.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea')).filter(
+            (inp) => !inp.closest('.example, .locating, .locating_popup') && !inp.closest('[data-rcfinteraction="typein"], [data-rcfinteraction="markedTextInput"], [data-rcfinteraction="hybridTextInput"]')
+          ).length,
+        0
+      );
+      return sum + innerCount;
+    }
+    return sum;
+  }, 0);
 
   for (const i of interactions) {
     if (i.status === 'UNSUPPORTED') warnings.push(`Unsupported interaction "${i.type}" (${i.count}x): answers cannot be filled.`);

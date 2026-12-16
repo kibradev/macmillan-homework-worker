@@ -1,6 +1,6 @@
 import { PlatformAdapter, PlatformId } from '../types/platform';
 import { Question } from '../types/question';
-import { extractQuestionsFromGenericDOM } from '../extractor/dom-scanner';
+import { extractQuestionsFromGenericDOM, revealTranscriptIfNeeded } from '../extractor/dom-scanner';
 import { fillFormField } from '../filler/form-filler';
 
 /**
@@ -27,10 +27,14 @@ export class MacmillanPlatformAdapter implements PlatformAdapter {
       const parsedUrl = new URL(url);
       const host = parsedUrl.hostname.toLowerCase();
       return (
-        host.includes('macmillaneducationeverywhere.com') ||
-        host.includes('languagehub.macmillaneducation.com') ||
-        host.includes('macmillanenglish.com') ||
-        host.includes('macmillan')
+        host === 'macmillaneducationeverywhere.com' ||
+        host.endsWith('.macmillaneducationeverywhere.com') ||
+        host === 'macmillaneducation.com' ||
+        host.endsWith('.macmillaneducation.com') ||
+        host === 'macmillanenglish.com' ||
+        host.endsWith('.macmillanenglish.com') ||
+        host === 'macmillan.localhost' ||
+        host.endsWith('.macmillan.localhost')
       );
     } catch {
       return false;
@@ -71,25 +75,38 @@ export class MacmillanPlatformAdapter implements PlatformAdapter {
      * If Macmillan embeds the activity within a same-origin iframe:
      * ------------------------------------------------------------- */
     const allIframes = Array.from(doc.querySelectorAll('iframe')) as HTMLIFrameElement[];
+    let bestIframeQuestions: Question[] = [];
+    let bestIframeHasRcf = false;
     for (const iframe of allIframes) {
       try {
         if (iframe.contentDocument && iframe.contentDocument.body) {
-          const iframeQuestions = extractQuestionsFromGenericDOM(iframe.contentDocument);
+          const iframeDoc = iframe.contentDocument;
+          const hasRcf = !!iframeDoc.querySelector('[data-rcfinteraction], .dev-rcf-content');
+          const preloadedTranscript = await revealTranscriptIfNeeded(iframeDoc);
+          const iframeQuestions = extractQuestionsFromGenericDOM(iframeDoc, { preloadedTranscript });
           if (iframeQuestions.length > 0) {
-            console.log(`[StudyPilot] Found ${iframeQuestions.length} questions inside iframe!`, iframe);
-            return iframeQuestions.map((q) => ({
-              ...q,
-              metadata: {
-                ...q.metadata,
-                platformSpecificId: `macmillan_${q.id}`,
-                isInsideIframe: true,
-              },
-            }));
+            const isBetter =
+              (hasRcf && !bestIframeHasRcf) ||
+              (hasRcf === bestIframeHasRcf && iframeQuestions.length > bestIframeQuestions.length);
+            if (isBetter) {
+              bestIframeQuestions = iframeQuestions;
+              bestIframeHasRcf = hasRcf;
+            }
           }
         }
       } catch (err) {
         console.warn('[StudyPilot] Could not read iframe contentDocument:', err);
       }
+    }
+    if (bestIframeQuestions.length > 0) {
+      return bestIframeQuestions.map((q) => ({
+        ...q,
+        metadata: {
+          ...q.metadata,
+          platformSpecificId: `macmillan_${q.id}`,
+          isInsideIframe: true,
+        },
+      }));
     }
 
     /* -------------------------------------------------------------
@@ -99,7 +116,8 @@ export class MacmillanPlatformAdapter implements PlatformAdapter {
      * Here we delegate to the robust DOM extractor and annotate with
      * Macmillan platform metadata.
      * ------------------------------------------------------------- */
-    const questions = extractQuestionsFromGenericDOM(doc);
+    const preloadedTranscript = await revealTranscriptIfNeeded(doc);
+    const questions = extractQuestionsFromGenericDOM(doc, { preloadedTranscript });
 
     return questions.map((q) => ({
       ...q,

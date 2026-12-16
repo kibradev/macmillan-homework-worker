@@ -21,6 +21,8 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     switch (type) {
       case 'multiple_choice':
         return 'Multiple Choice';
+      case 'multiple_select':
+        return 'Multiple Select';
       case 'fill_in_the_blank':
         return 'Fill In Blank';
       case 'dropdown':
@@ -29,6 +31,10 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         return 'True / False';
       case 'matching':
         return 'Matching';
+      case 'ordering':
+        return 'Word Ordering';
+      case 'sentence_builder':
+        return 'Sentence Builder';
       default:
         return 'Exercise';
     }
@@ -99,7 +105,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         </div>
       ) : (
         <div style={{ fontSize: '12px', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <HelpCircle size={14} /> Click "Generate Suggestions" to analyze with AI.
+          <HelpCircle size={14} /> Click "Suggestions" to analyze with AI.
         </div>
       )}
 

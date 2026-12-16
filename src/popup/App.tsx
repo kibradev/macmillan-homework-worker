@@ -12,7 +12,8 @@ import { getAIProvider } from '../ai';
 import { ScanQuestionsResponse, FillApprovedAnswerResponse } from '../types/messages';
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'assistant' | 'settings'>('assistant');
+  const isOnboarding = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('onboarding') === '1';
+  const [activeTab, setActiveTab] = useState<'assistant' | 'settings'>(isOnboarding ? 'settings' : 'assistant');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [platform, setPlatform] = useState<PlatformDetectionResult | null>(null);
@@ -21,38 +22,72 @@ export const App: React.FC = () => {
   const [isGenerating, setIsGenerating] = useState(false);
   const [isFilling, setIsFilling] = useState(false);
   const [activeFrameId, setActiveFrameId] = useState<number | undefined>(undefined);
-  const [banner, setBanner] = useState<BannerMessage | null>(null);
+  const [banner, setBanner] = useState<BannerMessage | null>(
+    isOnboarding
+      ? {
+          type: 'info',
+          text: 'Welcome to StudyPilot! Paste a free Gemini API key below (~30 sec), then open any homework page and press Quick Solve or Alt+S.',
+        }
+      : null
+  );
 
-  // Load user settings on startup
+  // Load user settings on startup and stay synced if the page updates settings (e.g. Next button picker)
   useEffect(() => {
     loadSettings().then((s) => {
       setSettings(s);
       setTheme(s.theme === 'light' ? 'light' : 'dark');
       document.documentElement.setAttribute('data-theme', s.theme === 'light' ? 'light' : 'dark');
     });
+
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
+    const onStorageChange = (changes: Record<string, chrome.storage.StorageChange>) => {
+      if (changes.studypilot_settings) {
+        loadSettings().then((s) => setSettings(s));
+      }
+    };
+    chrome.storage.onChanged.addListener(onStorageChange);
+    return () => chrome.storage.onChanged.removeListener(onStorageChange);
   }, []);
 
-  // Detect current platform and restore cached homework questions for this tab
+  // Detect current platform and restore cached homework questions for this tab,
+  // and keep Side Panel synced when the user switches tabs or navigates.
   useEffect(() => {
-    detectActiveTabPlatform();
-
-    const restoreCache = async () => {
+    const syncActiveTab = async () => {
+      detectActiveTabPlatform();
       const tab = await getActiveTab();
       if (tab?.id && tab.url) {
         const cached = await loadTabHomeworkCache(tab.id, tab.url);
         if (cached && cached.items && cached.items.length > 0) {
           setItems(cached.items);
-          if (cached.activeFrameId !== undefined) {
-            setActiveFrameId(cached.activeFrameId);
-          }
+          setActiveFrameId(cached.activeFrameId);
           setBanner({
             type: 'info',
             text: `Restored ${cached.items.length} questions from current session.`,
           });
+        } else {
+          setItems([]);
+          setActiveFrameId(undefined);
         }
       }
     };
-    restoreCache();
+
+    syncActiveTab();
+
+    if (typeof chrome === 'undefined' || !chrome.tabs) return;
+    const onActivated = () => {
+      void syncActiveTab();
+    };
+    const onUpdated = (_tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => {
+      if (tab.active && changeInfo.status === 'complete') {
+        void syncActiveTab();
+      }
+    };
+    chrome.tabs.onActivated?.addListener(onActivated);
+    chrome.tabs.onUpdated?.addListener(onUpdated);
+    return () => {
+      chrome.tabs.onActivated?.removeListener(onActivated);
+      chrome.tabs.onUpdated?.removeListener(onUpdated);
+    };
   }, []);
 
   // Auto-save questions to cache whenever items change
@@ -112,14 +147,14 @@ export const App: React.FC = () => {
 
   const ensureContentScriptInjected = async (tabId: number): Promise<boolean> => {
     try {
-      // Ping content script to see if active
-      await chrome.tabs.sendMessage(tabId, { action: 'PING_CONTENT_SCRIPT' });
+      // Ping top-frame content script specifically (manifest has all_frames: true)
+      await chrome.tabs.sendMessage(tabId, { action: 'PING_CONTENT_SCRIPT' }, { frameId: 0 });
       return true;
     } catch {
-      // If ping failed, try programmatic injection
+      // If ping failed, try programmatic injection into top frame
       try {
         await chrome.scripting.executeScript({
-          target: { tabId },
+          target: { tabId, frameIds: [0] },
           files: ['content.js'],
         });
         return true;
@@ -158,7 +193,7 @@ export const App: React.FC = () => {
     }
 
     try {
-      const response = await chrome.tabs.sendMessage(tabId, { action: 'DETECT_PLATFORM' });
+      const response = await chrome.tabs.sendMessage(tabId, { action: 'DETECT_PLATFORM' }, { frameId: 0 });
       if (response && response.success) {
         setPlatform(response.data);
       }
@@ -180,11 +215,13 @@ export const App: React.FC = () => {
     let response: ScanQuestionsResponse | null = null;
     let foundFrameId: number | undefined = undefined;
 
-    // 1. Try scanning top frame (frame 0)
+    // 1. Try scanning top frame (frame 0) explicitly
     try {
-      const topRes: ScanQuestionsResponse = await chrome.tabs.sendMessage(tabId, {
-        action: 'SCAN_QUESTIONS',
-      });
+      const topRes: ScanQuestionsResponse = await chrome.tabs.sendMessage(
+        tabId,
+        { action: 'SCAN_QUESTIONS' },
+        { frameId: 0 }
+      );
       if (topRes && topRes.success && topRes.questions && topRes.questions.length > 0) {
         response = topRes;
         foundFrameId = 0;
@@ -200,7 +237,7 @@ export const App: React.FC = () => {
           target: { tabId, allFrames: true },
           func: () => {
             const inputs = document.querySelectorAll(
-              'input:not([type="hidden"]), select, textarea, [contenteditable="true"], [role="textbox"], [role="radio"], [class*="gap"], [class*="blank"], [class*="activity"]'
+              '[data-rcfinteraction], input:not([type="hidden"]), select, textarea, [contenteditable="true"], [role="textbox"], [role="radio"], [role="checkbox"], [class*="gap"], [class*="blank"], [class*="activity"]'
             );
             return {
               inputsCount: inputs.length,
@@ -335,7 +372,7 @@ export const App: React.FC = () => {
       const found = reports
         .flatMap((r) => r.interactions as Array<{ type: string; status: string }>)
         .filter((i) => i.status !== 'passive')
-        .map((i) => (i.status === 'UNSUPPORTED' ? `${i.type} (desteklenmiyor)` : i.type));
+        .map((i) => (i.status === 'UNSUPPORTED' ? `${i.type} (unsupported)` : i.type));
       return found.length
         ? `The page contains: ${found.join(', ')}. For details, copy the "Diagnostic Report" and send it.`
         : 'No answerable component was found on the page.';
@@ -541,9 +578,8 @@ export const App: React.FC = () => {
           type: 'info',
           text: `Generated answers! Automatically filling fields into page...`,
         });
-        setTimeout(() => {
-          fillItemsList(updatedItems);
-        }, 150);
+        setIsGenerating(false);
+        await fillItemsList(updatedItems);
       } else {
         setBanner({
           type: 'success',
@@ -608,8 +644,8 @@ export const App: React.FC = () => {
           } catch {}
         }
 
-        // If not successful, try top frame (frame 0)
-        if (!response || !response.success) {
+        // If not successful and targeted frame was not 0, try top frame (frame 0) explicitly
+        if ((!response || !response.success) && targetFrameId !== 0) {
           try {
             response = (await chrome.tabs.sendMessage(
               tabId,
@@ -617,39 +653,57 @@ export const App: React.FC = () => {
                 action: 'FILL_APPROVED_ANSWER',
                 question: item.question,
                 answer: item.userEditedAnswer,
-              }
+              },
+              { frameId: 0 }
             )) as FillApprovedAnswerResponse;
           } catch {}
         }
 
-        // Direct DOM execution fallback for iframe inputs (guaranteed fallback)
-        if (!response || !response.success) {
+        // Direct DOM execution fallback strictly for fill_in_the_blank text inputs (never bypass safety or touch other question types)
+        if ((!response || !response.success) && item.question.type === 'fill_in_the_blank') {
           try {
-            const execResults = await chrome.scripting.executeScript({
-              target: { tabId, allFrames: true },
-              func: (qIndex: number, ans: string, qName?: string) => {
-                const doc = document;
-                const target =
-                  (qName ? doc.querySelector(`[name="${CSS.escape(qName)}"], #${CSS.escape(qName)}, [data-rcfid="${CSS.escape(qName)}"]`) : null) ||
-                  doc.querySelector(`#typein${qIndex}, [name="typein${qIndex}"], [data-rcfid="typein_${qIndex}"]`) ||
-                  doc.querySelectorAll('input.text, input.markedTextInput, input[name*="typein"]')[qIndex - 1];
+            const fieldSelector = item.question.fields[0]?.selector;
+            const fieldName = item.question.fields[0]?.name;
+            if (fieldSelector || fieldName) {
+              const execResults = await chrome.scripting.executeScript({
+                target: targetFrameId !== undefined ? { tabId, frameIds: [targetFrameId] } : { tabId, allFrames: true },
+                func: (selector: string | undefined, ans: string, qName: string | undefined) => {
+                  const doc = document;
+                  let target: Element | null = null;
+                  if (selector) {
+                    try {
+                      target = doc.querySelector(selector);
+                    } catch {}
+                  }
+                  if (!target && qName) {
+                    target = doc.querySelector(
+                      `input[name="${CSS.escape(qName)}"], textarea[name="${CSS.escape(qName)}"], #${CSS.escape(qName)}, [data-rcfid="${CSS.escape(qName)}"] input, [data-rcfid="${CSS.escape(qName)}"] textarea`
+                    );
+                  }
+                  if (!target) return false;
+                  const tag = target.tagName.toUpperCase();
+                  if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
+                  if (tag === 'INPUT') {
+                    const inputType = ((target as HTMLInputElement).type || 'text').toLowerCase();
+                    if (!['text', 'search', 'email', 'url', 'tel', 'number', ''].includes(inputType)) return false;
+                  }
+                  const field = target as HTMLInputElement | HTMLTextAreaElement;
+                  if (field.disabled || field.readOnly) return false;
+                  field.focus();
+                  field.value = ans;
+                  field.setAttribute('value', ans);
+                  field.dispatchEvent(new Event('input', { bubbles: true }));
+                  field.dispatchEvent(new Event('change', { bubbles: true }));
+                  field.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+                  field.blur();
+                  return field.value === ans;
+                },
+                args: [fieldSelector, item.userEditedAnswer, fieldName],
+              });
 
-                if (target && target instanceof HTMLInputElement) {
-                  target.focus();
-                  target.value = ans;
-                  target.setAttribute('value', ans);
-                  target.dispatchEvent(new Event('input', { bubbles: true }));
-                  target.dispatchEvent(new Event('change', { bubbles: true }));
-                  target.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
-                  return true;
-                }
-                return false;
-              },
-              args: [item.question.index, item.userEditedAnswer, item.question.fields[0]?.name],
-            });
-
-            if (execResults.some((r) => r.result === true)) {
-              response = { success: true, filled: true };
+              if (execResults.some((r) => r.result === true)) {
+                response = { success: true, filled: true };
+              }
             }
           } catch (execErr) {
             console.warn('Script execution fallback failed:', execErr);
@@ -718,7 +772,8 @@ export const App: React.FC = () => {
   };
 
   const handleToggleAllApprovals = () => {
-    const allApproved = items.every((i) => i.approved);
+    const fillable = items.filter((i) => Boolean(i.userEditedAnswer));
+    const allApproved = fillable.length > 0 && fillable.every((i) => i.approved);
     setItems((prev) =>
       prev.map((it) => ({
         ...it,
@@ -748,6 +803,32 @@ export const App: React.FC = () => {
   const handleSaveSettings = async (newSettings: UserSettings) => {
     await saveSettings(newSettings);
     setSettings(newSettings);
+  };
+
+  const handlePickNextButton = async () => {
+    const tabId = await getActiveTabId();
+    if (!tabId || !(await ensureContentScriptInjected(tabId))) {
+      setBanner({
+        type: 'warning',
+        text: 'Open your homework page first, then click "Pick on Page".',
+      });
+      return;
+    }
+    try {
+      await chrome.tabs.sendMessage(tabId, { action: 'START_PICK_NEXT_BUTTON' }, { frameId: 0 });
+      setBanner({
+        type: 'info',
+        text: 'Click the "Next" button on the homework page (press Esc to cancel).',
+      });
+      if (!isOnboarding && typeof chrome !== 'undefined' && chrome.extension?.getViews?.({ type: 'popup' })?.includes(window)) {
+        window.close();
+      }
+    } catch {
+      setBanner({
+        type: 'warning',
+        text: 'Could not start picker on this page. Reload the homework page (F5) and try again.',
+      });
+    }
   };
 
   if (!settings) {
@@ -801,7 +882,11 @@ export const App: React.FC = () => {
           onSnapshot={handleSnapshot}
         />
       ) : (
-        <SettingsTab settings={settings} onSaveSettings={handleSaveSettings} />
+        <SettingsTab
+          settings={settings}
+          onSaveSettings={handleSaveSettings}
+          onPickNextButton={handlePickNextButton}
+        />
       )}
     </div>
   );

@@ -38,8 +38,9 @@ export function validateElementSafety(element: Element | null): SafetyCheckResul
     }
   }
 
-  // Refuse submit inputs
-  if (tagName === 'INPUT' && (elType === 'submit' || DANGEROUS_PATTERNS.some((p) => p.test(textContent)))) {
+  // Refuse button-like submit inputs (never block normal text inputs whose existing value happens to contain words like "upgrade" or "submit")
+  const isButtonLikeInput = ['submit', 'button', 'image', 'reset'].includes(elType);
+  if (tagName === 'INPUT' && (elType === 'submit' || (isButtonLikeInput && DANGEROUS_PATTERNS.some((p) => p.test(textContent))))) {
     return {
       isSafe: false,
       reason: 'Safety policy violation: automated assignment submission is strictly prohibited.',
@@ -65,11 +66,21 @@ export function validateElementSafety(element: Element | null): SafetyCheckResul
   return { isSafe: true };
 }
 
+const DANGEROUS_NAV_PATTERNS = [
+  ...DANGEROUS_PATTERNS,
+  /\bcheck\b/i,
+  /\bfinish\b/i,
+  /\bsend\b/i,
+  /\bgönder\b/i,
+  /\bbitir\b/i,
+  /\bkontrol\b/i,
+];
+
 /**
  * Safety check for navigation buttons (the "Next" of the optional solve-everything mode).
  * validateElementSafety answers "is this an exercise field?"; a Next button is not one, so it needs its own check.
- * It refuses anything that could submit or grade work: dangerous wording in the label, class or id, an explicit
- * type="submit", or a typeless button inside a <form> (which would submit that form).
+ * It refuses anything that could submit, check, finish or grade work: dangerous wording in the label, class or id,
+ * an explicit type="submit", or a typeless button inside a <form> (which would submit that form).
  */
 export function validateNavigationSafety(element: Element | null): SafetyCheckResult {
   if (!element) return { isSafe: false, reason: 'Target element was not found in the DOM.' };
@@ -86,7 +97,7 @@ export function validateNavigationSafety(element: Element | null): SafetyCheckRe
   const explicitType = (element.getAttribute('type') || '').toLowerCase();
   const submitsForm = explicitType === 'submit' || (element.tagName === 'BUTTON' && explicitType === '' && !!element.closest('form'));
 
-  if (submitsForm || DANGEROUS_PATTERNS.some((p) => p.test(label))) {
+  if (submitsForm || DANGEROUS_NAV_PATTERNS.some((p) => p.test(label))) {
     return {
       isSafe: false,
       reason: 'Safety policy violation: automated assignment submission or grade triggering is blocked.',

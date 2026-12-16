@@ -10,6 +10,7 @@ import { UserSettings, getActiveProviderConfig } from '../storage/settings';
 
 export interface PipelineDeps {
   loadSettings(): Promise<UserSettings>;
+  saveSettings?(settings: UserSettings): Promise<void>;
   getProvider(id: UserSettings['selectedProvider']): AIProvider;
   /** Finds the frame that holds the activity and extracts its questions. */
   scanFrames(tabId: number): Promise<{ frameId: number; questions: Question[] } | null>;
@@ -53,6 +54,9 @@ export interface Progress {
   summary?: { total: number; filled: number; failed: number };
   /** Present while the optional "solve everything" mode runs. */
   series?: { current: number; max: number; finished?: boolean; completed?: number };
+  /** True when the run stopped because no API key is set yet (tells the panel to show quick key setup). */
+  needsApiKey?: boolean;
+  providerId?: UserSettings['selectedProvider'];
 }
 
 export type Report = (progress: Progress) => void;
@@ -107,7 +111,9 @@ export async function solveStep(deps: PipelineDeps, session: Session, report: Re
   if (!config.apiKey.trim()) {
     report({
       stage: 'error',
-      text: `${settings.selectedProvider} API key is missing. Open Settings from the StudyPilot icon in the browser toolbar and add one.`,
+      text: `${settings.selectedProvider} API key is missing. Paste your key below or open Settings from the StudyPilot toolbar icon.`,
+      needsApiKey: true,
+      providerId: settings.selectedProvider,
     });
     return false;
   }
@@ -134,16 +140,34 @@ export async function solveStep(deps: PipelineDeps, session: Session, report: Re
 }
 
 /** Step 3: put the answers on the page, one question at a time, reporting after each. */
-export async function fillStep(deps: PipelineDeps, tabId: number, session: Session, report: Report): Promise<{ filled: number; failed: number }> {
+export async function fillStep(
+  deps: PipelineDeps,
+  tabId: number,
+  session: Session,
+  report: Report,
+  onlyIds?: Set<string>
+): Promise<{ filled: number; failed: number }> {
   const statuses: Record<string, { status: ItemStatus; error?: string }> = {};
-  const targets = session.questions.filter((q) => session.answers[q.id]?.answer?.trim());
-  let filled = 0;
+  if (onlyIds) {
+    // Questions outside the retry subset were already filled earlier
+    for (const q of session.questions) {
+      if (!onlyIds.has(q.id) && session.answers[q.id]?.answer?.trim()) {
+        statuses[q.id] = { status: 'filled' };
+      }
+    }
+  }
+  const targets = session.questions.filter(
+    (q) => session.answers[q.id]?.answer?.trim() && (!onlyIds || onlyIds.has(q.id))
+  );
+  let filled = onlyIds ? Object.values(statuses).filter((s) => s.status === 'filled').length : 0;
   let failed = 0;
 
   for (const [position, question] of targets.entries()) {
     report({
       stage: 'fill',
-      text: `Filling in answers… (${position + 1}/${targets.length})`,
+      text: onlyIds
+        ? `Retrying failed fields… (${position + 1}/${targets.length})`
+        : `Filling in answers… (${position + 1}/${targets.length})`,
       items: toItems(session, statuses),
     });
 
@@ -163,7 +187,7 @@ export async function fillStep(deps: PipelineDeps, tabId: number, session: Sessi
     }
   }
 
-  const skipped = session.questions.length - targets.length;
+  const skipped = session.questions.filter((q) => !session.answers[q.id]?.answer?.trim()).length;
   report({
     stage: 'done',
     text:

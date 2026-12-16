@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "StudyPilot - AI Homework Assistant",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Locally running, privacy-first AI homework assistant for educational platforms like Macmillan Education Everywhere.",
   "action": {
     "default_popup": "index.html",
@@ -38,6 +38,15 @@
   ],
   "side_panel": {
     "default_path": "index.html"
+  },
+  "commands": {
+    "quick-solve": {
+      "suggested_key": {
+        "default": "Alt+S",
+        "mac": "Alt+S"
+      },
+      "description": "Quick Solve the active homework page"
+    }
   },
   "host_permissions": [
     "https://generativelanguage.googleapis.com/*",

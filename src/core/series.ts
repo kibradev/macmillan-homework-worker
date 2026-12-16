@@ -82,10 +82,12 @@ export async function runSeries(
     // A freshly loaded activity may need a moment before its questions can be read
     let session = await scanStep(deps, tabId, scoped);
     for (let attempt = 1; !session && attempt < SCAN_RETRIES && !control.stopped; attempt++) {
-      await deps.wait(1500);
+      await pause(1500);
+      if (control.stopped) break;
       lastError = '';
       session = await scanStep(deps, tabId, scoped);
     }
+    if (control.stopped) return finish(true, 'Stopped.');
     if (!session) return finish(false, lastError || 'No questions to solve were found.');
 
     if (!(await solveStep(deps, session, scoped))) return finish(false, lastError || 'The questions could not be solved.');

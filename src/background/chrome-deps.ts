@@ -1,6 +1,6 @@
 import { SeriesDeps } from '../core/series';
 import { getAIProvider } from '../ai';
-import { loadSettings } from '../storage/settings';
+import { loadSettings, saveSettings } from '../storage/settings';
 
 /**
  * Real-browser implementation of the pipeline's dependencies.
@@ -31,6 +31,7 @@ const send = <T>(tabId: number, frameId: number, message: object): Promise<T | n
 
 export const chromeDeps: SeriesDeps = {
   loadSettings,
+  saveSettings,
   getProvider: getAIProvider,
 
   async scanFrames(tabId) {
@@ -54,7 +55,7 @@ export const chromeDeps: SeriesDeps = {
         { action: 'INSPECT_PAGE' }
       );
       for (const i of res?.report?.interactions ?? []) {
-        if (i.status !== 'passive') found.push(i.status === 'UNSUPPORTED' ? `${i.type} (desteklenmiyor)` : i.type);
+        if (i.status !== 'passive') found.push(i.status === 'UNSUPPORTED' ? `${i.type} (unsupported)` : i.type);
       }
     }
     if (found.length === 0) return 'The homework may not have fully loaded; reload the page (F5) and try again.';
@@ -80,13 +81,25 @@ export const chromeDeps: SeriesDeps = {
 
   async clickNext(tabId) {
     const settings = await loadSettings();
-    // The Next button belongs to the page around the activity: the top frame
-    const res = await send<{ success: boolean; clicked?: boolean; reason?: string }>(tabId, 0, {
+    const selector = settings.nextButtonSelector || undefined;
+    // Try the top frame first (where the course shell usually keeps Next), then fall back to child frames if needed
+    const topRes = await send<{ success: boolean; clicked?: boolean; reason?: string }>(tabId, 0, {
       action: 'CLICK_NEXT',
-      selector: settings.nextButtonSelector || undefined,
+      selector,
     });
-    if (!res) return { clicked: false, reason: 'The page did not respond.' };
-    return { clicked: !!res.clicked, reason: res.reason };
+    if (topRes?.clicked) return { clicked: true };
+
+    const frames = (await listFrames(tabId)).filter((f) => f.frameId !== 0);
+    for (const frame of frames) {
+      const subRes = await send<{ success: boolean; clicked?: boolean; reason?: string }>(tabId, frame.frameId, {
+        action: 'CLICK_NEXT',
+        selector,
+      });
+      if (subRes?.clicked) return { clicked: true };
+    }
+
+    if (!topRes) return { clicked: false, reason: 'The page did not respond.' };
+    return { clicked: false, reason: topRes.reason };
   },
 
   wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

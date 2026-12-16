@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Eye, EyeOff, Loader2, ShieldCheck, Zap } from 'lucide-react';
+import { Check, Crosshair, ExternalLink, Eye, EyeOff, Loader2, ShieldCheck, Zap } from 'lucide-react';
 import { AIProviderId } from '../../types/ai';
 import { UserSettings } from '../../storage/settings';
 import { getAllAIProviders, getAIProvider } from '../../ai';
@@ -7,20 +7,48 @@ import { getAllAIProviders, getAIProvider } from '../../ai';
 interface SettingsTabProps {
   settings: UserSettings;
   onSaveSettings: (newSettings: UserSettings) => Promise<void>;
+  onPickNextButton?: () => void;
 }
 
-export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettings }) => {
+const KEY_HELP_LINKS: Record<AIProviderId, { label: string; url: string }> = {
+  gemini: { label: 'Get free key', url: 'https://aistudio.google.com/apikey' },
+  openai: { label: 'OpenAI API keys', url: 'https://platform.openai.com/api-keys' },
+  anthropic: { label: 'Anthropic Console', url: 'https://console.anthropic.com/settings/keys' },
+};
+
+export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettings, onPickNextButton }) => {
   const [localSettings, setLocalSettings] = useState<UserSettings>(settings);
+  const [isCustomModel, setIsCustomModel] = useState<boolean>(() => {
+    const prov = getAIProvider(settings.selectedProvider);
+    const saved = settings.selectedModels[settings.selectedProvider];
+    return Boolean(saved) && !prov.getAvailableModels().some((m) => m.id === saved);
+  });
   const [showKey, setShowKey] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
 
-  // Keep localSettings in sync if parent settings change
+  // Sync external changes (theme toggle or Next button picked on page) without clobbering active typing
   React.useEffect(() => {
-    setLocalSettings(settings);
-  }, [settings]);
+    setLocalSettings((prev) => {
+      if (prev.theme === settings.theme && prev.nextButtonSelector === settings.nextButtonSelector) return prev;
+      return {
+        ...prev,
+        theme: settings.theme,
+        nextButtonSelector: settings.nextButtonSelector,
+      };
+    });
+  }, [settings.theme, settings.nextButtonSelector]);
+
+  const updateAndAutoSave = (updater: (prev: UserSettings) => UserSettings) => {
+    setLocalSettings((prev) => {
+      const updated = updater(prev);
+      onSaveSettings(updated).catch(() => {});
+      return updated;
+    });
+    setSavedSuccess(false);
+  };
 
   const providers = getAllAIProviders();
   const currentProvider = getAIProvider(localSettings.selectedProvider);
@@ -29,46 +57,53 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
   const handleProviderChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const newProviderId = e.target.value as AIProviderId;
     const providerObj = getAIProvider(newProviderId);
+    const modelForProvider = localSettings.selectedModels[newProviderId] || providerObj.getDefaultModelId();
     const updated: UserSettings = {
       ...localSettings,
       selectedProvider: newProviderId,
       selectedModels: {
         ...localSettings.selectedModels,
-        [newProviderId]: localSettings.selectedModels[newProviderId] || providerObj.getDefaultModelId(),
+        [newProviderId]: modelForProvider,
       },
     };
     setLocalSettings(updated);
+    setIsCustomModel(!providerObj.getAvailableModels().some((m) => m.id === modelForProvider));
     onSaveSettings(updated).catch(() => {});
     setTestResult(null);
   };
 
   const handleApiKeyChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
-    const updated: UserSettings = {
-      ...localSettings,
-      apiKeys: {
-        ...localSettings.apiKeys,
-        [localSettings.selectedProvider]: val,
-      },
-    };
-    setLocalSettings(updated);
-    // Instant auto-save to storage on change so user never loses it
-    onSaveSettings(updated).catch(() => {});
+    setLocalSettings((prev) => {
+      const updated: UserSettings = {
+        ...prev,
+        apiKeys: {
+          ...prev.apiKeys,
+          [prev.selectedProvider]: val,
+        },
+      };
+      // Auto-save without letting the async round-trip clobber newer keystrokes
+      onSaveSettings(updated).catch(() => {});
+      return updated;
+    });
     setTestResult(null);
     setSavedSuccess(false);
   };
 
   const handleModelChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const val = e.target.value;
-    const updated: UserSettings = {
-      ...localSettings,
-      selectedModels: {
-        ...localSettings.selectedModels,
-        [localSettings.selectedProvider]: val,
-      },
-    };
-    setLocalSettings(updated);
-    onSaveSettings(updated).catch(() => {});
+    setIsCustomModel(false);
+    setLocalSettings((prev) => {
+      const updated: UserSettings = {
+        ...prev,
+        selectedModels: {
+          ...prev.selectedModels,
+          [prev.selectedProvider]: val,
+        },
+      };
+      onSaveSettings(updated).catch(() => {});
+      return updated;
+    });
   };
 
   const handleTestConnection = async () => {
@@ -116,8 +151,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
   };
 
   const currentApiKey = localSettings.apiKeys[localSettings.selectedProvider] || '';
-  const currentModelId =
-    localSettings.selectedModels[localSettings.selectedProvider] || currentProvider.getDefaultModelId();
+  const rawModelId = localSettings.selectedModels[localSettings.selectedProvider] ?? '';
+  const currentModelId = isCustomModel ? rawModelId : rawModelId || currentProvider.getDefaultModelId();
 
   return (
     <div className="tab-content">
@@ -143,11 +178,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
         <label className="form-label">Model Selection</label>
         <select
           className="form-select"
-          value={availableModels.some((m) => m.id === currentModelId) ? currentModelId : 'custom'}
+          value={!isCustomModel && availableModels.some((m) => m.id === currentModelId) ? currentModelId : 'custom'}
           onChange={(e) => {
             if (e.target.value !== 'custom') {
               handleModelChange(e);
             } else {
+              setIsCustomModel(true);
               setLocalSettings((prev) => ({
                 ...prev,
                 selectedModels: {
@@ -165,15 +201,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
           ))}
           <option value="custom">Custom Model ID...</option>
         </select>
-        {!availableModels.some((m) => m.id === currentModelId) && (
+        {(isCustomModel || !availableModels.some((m) => m.id === currentModelId)) && (
           <input
             type="text"
             className="form-input"
             style={{ marginTop: '6px' }}
-            value={currentModelId}
+            value={rawModelId}
             onChange={(e) => {
               const val = e.target.value;
-              setLocalSettings((prev) => ({
+              updateAndAutoSave((prev) => ({
                 ...prev,
                 selectedModels: {
                   ...prev.selectedModels,
@@ -185,16 +221,35 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
           />
         )}
         <span className="form-hint">
-          {availableModels.find((m) => m.id === currentModelId)?.description ||
-            `Current model: ${currentModelId || 'None'}`}
+          {!isCustomModel
+            ? availableModels.find((m) => m.id === currentModelId)?.description || `Current model: ${currentModelId || 'None'}`
+            : `Custom model: ${rawModelId || 'Enter model ID above'}`}
         </span>
       </div>
 
       {/* API Key */}
       <div className="form-group">
-        <label className="form-label">
-          {currentProvider.name} API Key
-        </label>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+          <label className="form-label" style={{ margin: 0 }}>
+            {currentProvider.name} API Key
+          </label>
+          <a
+            href={KEY_HELP_LINKS[localSettings.selectedProvider].url}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              fontSize: '11px',
+              color: 'var(--accent-primary)',
+              textDecoration: 'none',
+              fontWeight: 600,
+            }}
+          >
+            {KEY_HELP_LINKS[localSettings.selectedProvider].label} <ExternalLink size={11} />
+          </a>
+        </div>
         <div className="input-with-button">
           <input
             type={showKey ? 'text' : 'password'}
@@ -212,6 +267,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
             {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
           </button>
         </div>
+        <span className="form-hint">
+          Changes save automatically. Shortcut: press <strong>Alt+S</strong> on any homework page to Quick Solve.
+        </span>
       </div>
 
       {/* Connection Test */}
@@ -253,12 +311,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
           <input
             type="checkbox"
             checked={localSettings.autoFillOnGenerate}
-            onChange={(e) =>
-              setLocalSettings((prev) => ({
+            onChange={(e) => {
+              const checked = e.target.checked;
+              updateAndAutoSave((prev) => ({
                 ...prev,
-                autoFillOnGenerate: e.target.checked,
-              }))
-            }
+                autoFillOnGenerate: checked,
+              }));
+            }}
           />
           <span style={{ fontSize: '11px' }}>
             Automatically fill fields as soon as AI generates answers
@@ -268,12 +327,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
           <input
             type="checkbox"
             checked={localSettings.autoApproveAll}
-            onChange={(e) =>
-              setLocalSettings((prev) => ({
+            onChange={(e) => {
+              const checked = e.target.checked;
+              updateAndAutoSave((prev) => ({
                 ...prev,
-                autoApproveAll: e.target.checked,
-              }))
-            }
+                autoApproveAll: checked,
+              }));
+            }}
           />
           <span style={{ fontSize: '11px' }}>
             Auto-approve all suggestions by default
@@ -295,12 +355,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
           <input
             type="checkbox"
             checked={localSettings.saveKeyToSessionOnly}
-            onChange={(e) =>
-              setLocalSettings((prev) => ({
+            onChange={(e) => {
+              const checked = e.target.checked;
+              updateAndAutoSave((prev) => ({
                 ...prev,
-                saveKeyToSessionOnly: e.target.checked,
-              }))
-            }
+                saveKeyToSessionOnly: checked,
+              }));
+            }}
           />
           <span style={{ fontSize: '11px' }}>
             {localSettings.saveKeyToSessionOnly
@@ -313,19 +374,30 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ settings, onSaveSettin
       {/* Auto-advance (optional "solve everything" mode) */}
       <div className="form-group">
         <label className="form-label">Next button selector (optional)</label>
-        <input
-          type="text"
-          className="form-input"
-          value={localSettings.nextButtonSelector}
-          onChange={(e) => {
-            const val = e.target.value;
-            setLocalSettings((prev) => ({ ...prev, nextButtonSelector: val }));
-          }}
-          placeholder="Leave empty to find it by its label. E.g. button.next-activity"
-        />
+        <div className="input-with-button">
+          <input
+            type="text"
+            className="form-input"
+            value={localSettings.nextButtonSelector}
+            onChange={(e) => {
+              const val = e.target.value;
+              updateAndAutoSave((prev) => ({ ...prev, nextButtonSelector: val }));
+            }}
+            placeholder="Leave empty to auto-detect, or click Pick"
+          />
+          {onPickNextButton && (
+            <button
+              className="btn btn-secondary btn-sm"
+              style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}
+              onClick={onPickNextButton}
+              title="Click the Next button directly on your homework page"
+            >
+              <Crosshair size={13} /> Pick
+            </button>
+          )}
+        </div>
         <span className="form-hint">
-          Only used by the &quot;Solve All&quot; option of the on-page panel. If the extension cannot find the Next button, or
-          finds more than one candidate, paste the button&apos;s CSS selector here.
+          Only used by &quot;Solve All&quot;. Leave empty to auto-detect, or press <strong>Pick</strong> and click the Next button on the page.
         </span>
       </div>
 

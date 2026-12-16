@@ -1,5 +1,6 @@
 import { Progress, Session, fillStep, runAutoPilot, scanStep, solveStep } from './autopilot';
 import { SeriesControl, SeriesDeps, runSeries } from './series';
+import { AIProviderId } from '../types/ai';
 
 /** Messages the in-page panel sends to the background over a port. */
 export type UiCommand =
@@ -7,6 +8,8 @@ export type UiCommand =
   | { cmd: 'scan' }
   | { cmd: 'solve'; session: Session }
   | { cmd: 'fill'; session: Session }
+  | { cmd: 'retry_failed'; session: Session; failedIds: string[] }
+  | { cmd: 'save_key'; apiKey: string; providerId?: AIProviderId }
   | { cmd: 'series'; max: number; delaySeconds: number }
   | { cmd: 'stop' };
 
@@ -59,6 +62,36 @@ export async function handleUiCommand(
           await fillStep(deps, tabId, command.session, report);
         }
         send({ type: 'result', session: command.session });
+        return;
+      }
+      case 'retry_failed': {
+        if (!command.session.questions.length || !command.failedIds.length) {
+          report({ stage: 'error', text: 'No failed questions to retry.' });
+        } else {
+          await fillStep(deps, tabId, command.session, report, new Set(command.failedIds));
+        }
+        send({ type: 'result', session: command.session });
+        return;
+      }
+      case 'save_key': {
+        const trimmed = (command.apiKey || '').trim();
+        if (!trimmed) {
+          report({ stage: 'error', text: 'Please paste a valid API key.', needsApiKey: true });
+          send({ type: 'result', session: null });
+          return;
+        }
+        const settings = await deps.loadSettings();
+        const providerId = command.providerId || settings.selectedProvider;
+        const updated = {
+          ...settings,
+          selectedProvider: providerId,
+          apiKeys: { ...settings.apiKeys, [providerId]: trimmed },
+        };
+        if (deps.saveSettings) {
+          await deps.saveSettings(updated);
+        }
+        // Immediately run autopilot so the user gets answers in one click after pasting their key
+        send({ type: 'result', session: await runAutoPilot(deps, tabId, report) });
         return;
       }
     }

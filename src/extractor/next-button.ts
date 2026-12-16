@@ -22,9 +22,16 @@ function accessibleName(el: Element): string {
 }
 
 function isUsable(el: HTMLElement): boolean {
-  if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
   if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return false;
-  if (el.style.display === 'none' || el.style.visibility === 'hidden') return false;
+  const view = el.ownerDocument?.defaultView;
+  for (let curr: HTMLElement | null = el; curr; curr = curr.parentElement) {
+    if (curr.hidden || curr.getAttribute('aria-hidden') === 'true') return false;
+    if (curr.style.display === 'none' || curr.style.visibility === 'hidden') return false;
+    if (view?.getComputedStyle) {
+      const cs = view.getComputedStyle(curr);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    }
+  }
   return true;
 }
 

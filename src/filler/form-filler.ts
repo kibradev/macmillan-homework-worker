@@ -17,10 +17,11 @@ export function findDeepElement(root: Document | Element | ShadowRoot, selector:
       const found = findDeepElement(child.shadowRoot, selector);
       if (found) return found;
     }
-    if (child instanceof HTMLIFrameElement) {
+    if ((child.tagName || '').toUpperCase() === 'IFRAME') {
       try {
-        if (child.contentDocument && child.contentDocument.body) {
-          const found = findDeepElement(child.contentDocument, selector);
+        const frame = child as HTMLIFrameElement;
+        if (frame.contentDocument && frame.contentDocument.body) {
+          const found = findDeepElement(frame.contentDocument, selector);
           if (found) return found;
         }
       } catch {}
@@ -44,7 +45,8 @@ function normalizeOptionText(text: string): string {
  * repeatedly: try one gentle strategy at a time and stop as soon as aria-checked turns true.
  */
 async function tickCheckbox(el: HTMLElement): Promise<boolean> {
-  const isTicked = () => el.getAttribute('aria-checked') === 'true';
+  const isNative = (el.tagName || '').toUpperCase() === 'INPUT';
+  const isTicked = () => (isNative ? (el as HTMLInputElement).checked : el.getAttribute('aria-checked') === 'true');
   if (isTicked()) return true;
 
   const view = (el.ownerDocument.defaultView || window) as any;
@@ -80,14 +82,14 @@ async function tickCheckbox(el: HTMLElement): Promise<boolean> {
  * text preferred ("no" must not match "not enough information").
  */
 export function findOptionIndex(options: ArrayLike<{ value: string; text: string }>, answer: string): number {
-  const wanted = normalizeOptionText(answer);
+  const wanted = normalizeOptionText(answer) || answer.trim();
   const rawAnswer = answer.trim().toLowerCase();
   if (!wanted) return -1;
 
   const entries = Array.from(options).map((opt, index) => ({
     index,
     value: (opt.value || '').trim().toLowerCase(),
-    text: normalizeOptionText(opt.text || ''),
+    text: normalizeOptionText(opt.text || '') || (opt.text || '').trim(),
   }));
 
   const exact = entries.find((e) => e.text && (e.text === wanted || (e.value && e.value === rawAnswer)));
@@ -395,51 +397,58 @@ export async function fillFormField(
     return fillSentenceBuilder(doc, question, approvedAnswer);
   }
 
-  // 1. If this is a Dropdown question, handle select element directly!
+  // 1. If this is a Dropdown question (native <select>, complexDroppable gap, or locating choice popup), handle directly!
   if (question.type === 'dropdown') {
+    let foundTarget = false;
     for (const field of question.fields) {
       const el = findDeepElement(doc, field.selector);
       if (el) {
+        foundTarget = true;
         const filled = await fillAnyElement(doc, el, approvedAnswer);
         if (filled) return { success: true };
       }
+    }
+    if (foundTarget) {
+      return {
+        success: false,
+        error: `Could not apply "${approvedAnswer}" to Question #${question.index}.`,
+      };
     }
   }
 
   // 2. Multiple choice & True/False handling (only for non-dropdown)
   if ((question.type === 'multiple_choice' || question.type === 'true_false') && (question.options && question.options.length > 0)) {
+    const textIndex = findOptionIndex(
+      question.options.map((o) => ({ value: o.value, text: o.label })),
+      approvedAnswer
+    );
+    // Only use A-D letter shortcut when the answer did not match any option text directly (so option "a" beats index 0)
     let matchedOptionIndex = -1;
-    if (/^[a-d]$/i.test(cleanAnswer) && question.options) {
+    if (textIndex < 0 && /^[a-d]$/i.test(cleanAnswer)) {
       const letterCode = cleanAnswer.toUpperCase().charCodeAt(0) - 65; // A=0, B=1, C=2, D=3
       if (letterCode >= 0 && letterCode < question.options.length) {
         matchedOptionIndex = letterCode;
       }
     }
 
-    if (question.options && question.options.length > 0) {
-      const textIndex = findOptionIndex(
-        question.options.map((o) => ({ value: o.value, text: o.label })),
-        approvedAnswer
-      );
-      const matchedOpt =
-        (matchedOptionIndex >= 0 ? question.options[matchedOptionIndex] : null) ||
-        (textIndex >= 0 ? question.options[textIndex] : null);
+    const matchedOpt =
+      (textIndex >= 0 ? question.options[textIndex] : null) ||
+      (matchedOptionIndex >= 0 ? question.options[matchedOptionIndex] : null);
 
-      if (!matchedOpt) {
-        return {
-          success: false,
-          error: `The answer "${approvedAnswer}" does not match any option of Question #${question.index}.`,
-        };
-      }
+    if (!matchedOpt) {
+      return {
+        success: false,
+        error: `The answer "${approvedAnswer}" does not match any option of Question #${question.index}.`,
+      };
+    }
 
-      // Only use matchedOpt.elementSelector if field itself is NOT a droppable gap
-      const isDroppableQuestion = question.fields.some((f) => f.id.includes('drag') || f.name?.includes('gap'));
-      if (!isDroppableQuestion && matchedOpt && matchedOpt.elementSelector) {
-        const el = findDeepElement(doc, matchedOpt.elementSelector);
-        if (el && (await fillAnyElement(doc, el, approvedAnswer))) {
-          console.log('[StudyPilot] Successfully matched and filled via matchedOpt selector');
-          return { success: true };
-        }
+    // Only use matchedOpt.elementSelector if field itself is NOT a droppable gap
+    const isDroppableQuestion = question.fields.some((f) => f.id.includes('drag') || f.name?.includes('gap'));
+    if (!isDroppableQuestion && matchedOpt.elementSelector) {
+      const el = findDeepElement(doc, matchedOpt.elementSelector);
+      if (el && (await fillAnyElement(doc, el, approvedAnswer))) {
+        console.log('[StudyPilot] Successfully matched and filled via matchedOpt selector');
+        return { success: true };
       }
     }
 
@@ -698,11 +707,20 @@ async function placeWordInGap(gap: HTMLElement, wordBox: HTMLElement, answer: st
   }
 
   const banked = Array.from(wordBox.querySelectorAll('.dragItem')) as HTMLElement[];
-  const candidates = banked.length > 0 ? banked : (Array.from(wordBox.querySelectorAll('li, .draggable, [data-rcfid*="drag"]')) as HTMLElement[]);
-  const index = findOptionIndex(
+  const allCandidates = banked.length > 0 ? banked : (Array.from(wordBox.querySelectorAll('li, .draggable, [data-rcfid*="drag"]')) as HTMLElement[]);
+  const unusedCandidates = allCandidates.filter((c) => !c.classList.contains('dragged'));
+  let candidates = unusedCandidates.length > 0 ? unusedCandidates : allCandidates;
+  let index = findOptionIndex(
     candidates.map((c) => ({ value: '', text: c.textContent || '' })),
     answer
   );
+  if (index < 0 && candidates !== allCandidates) {
+    candidates = allCandidates;
+    index = findOptionIndex(
+      candidates.map((c) => ({ value: '', text: c.textContent || '' })),
+      answer
+    );
+  }
   if (index < 0) {
     console.warn('[StudyPilot] No phrase in the word bank matches', answer);
     return false;
@@ -772,7 +790,8 @@ export async function fillAnyElement(doc: Document, el: HTMLElement, approvedAns
       console.log(`[StudyPilot] Selecting option #${targetIndex} ("${selectEl.options[targetIndex].text}") for select:`, selectEl);
       // Macmillan's jQuery UI selectmenu only fires its change handlers when the index actually changes,
       // so first let the page's own widget do the selection (MAIN world) before touching the native select.
-      if (selectEl.id) {
+      const canSendChromeMsg = typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function';
+      if (selectEl.id && canSendChromeMsg) {
         const viaWidget = await chrome.runtime
           .sendMessage({ action: 'SYNC_RCF_SELECT', selectId: selectEl.id, index: targetIndex })
           .catch(() => null);
@@ -821,12 +840,11 @@ export async function fillAnyElement(doc: Document, el: HTMLElement, approvedAns
             console.log('[StudyPilot] Found matching jQuery UI menu item, clicking:', targetLi);
             const clickTarget = (targetLi.querySelector('.ui-menu-item-wrapper') as HTMLElement | null) || targetLi;
             
-            // Dispatch complete hover and click sequence expected by jQuery UI
+            // Dispatch complete hover and click sequence expected by jQuery UI (single click event)
             clickTarget.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: docOwner.defaultView || window }));
             clickTarget.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: docOwner.defaultView || window }));
             clickTarget.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: docOwner.defaultView || window }));
             clickTarget.click();
-            clickTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: docOwner.defaultView || window }));
           }
         }
 
@@ -842,7 +860,7 @@ export async function fillAnyElement(doc: Document, el: HTMLElement, approvedAns
 
         // 3. Trigger Macmillan RCF customRcfSelectMenu refresh & jQuery triggers
         // jQuery lives in the page's MAIN world; the content script is isolated, so ask the background to run it there.
-        if (selectEl.id) {
+        if (selectEl.id && canSendChromeMsg) {
           const synced = await chrome.runtime
             .sendMessage({ action: 'SYNC_RCF_SELECT', selectId: selectEl.id })
             .catch(() => null);
@@ -865,23 +883,18 @@ export async function fillAnyElement(doc: Document, el: HTMLElement, approvedAns
   if (tag === 'INPUT' || tag === 'TEXTAREA') {
     const inputEl = el as HTMLInputElement;
     if (inputEl.type === 'radio' || inputEl.type === 'checkbox') {
-      clickElement(el);
+      if (!inputEl.checked) {
+        clickElement(el);
+      }
       flashHighlight(el);
       return true;
     }
 
-    // MACMILLAN RCF SPECIAL HANDLING:
-    // If element is a direct markedTextInput or standard text input, fill it directly and cleanly
+    // MACMILLAN RCF / FRAMEWORK-SAFE TYPED INPUT FILLING:
+    // Use native prototype setter + InputEvent / KeyboardEvent / change / blur so React, Angular, jQuery & RCF all record the value.
     console.log('[StudyPilot] Direct INPUT tag detected, filling answer:', approvedAnswer);
-    inputEl.focus();
-    inputEl.value = approvedAnswer;
-    inputEl.setAttribute('value', approvedAnswer);
-    
-    // Macmillan RCF markedTextInput listens to input, change, and keyup
-    inputEl.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
-    inputEl.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
-    inputEl.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, cancelable: true }));
-    
+    setNativeValue(inputEl as HTMLInputElement | HTMLTextAreaElement, approvedAnswer);
+
     // If inside a locating_popup with okButton, confirm it
     const rcfPopup = el.closest('.locating_popup, .locating_typein_container') as HTMLElement | null;
     const okBtn = (rcfPopup?.querySelector('.okButton, [class*="okButton"], a.okButton') as HTMLElement | null) ||
@@ -891,8 +904,9 @@ export async function fillAnyElement(doc: Document, el: HTMLElement, approvedAns
       clickElement(okBtn);
     }
 
+    inputEl.blur();
     flashHighlight(el);
-    return true;
+    return inputEl.value === approvedAnswer;
   }
 
 
@@ -911,7 +925,9 @@ export async function fillAnyElement(doc: Document, el: HTMLElement, approvedAns
 
   // 4. SPECIAL MACMILLAN CLICK-AND-STICK / DRAG-TARGET FILLING
   if (el.classList.contains('dragTarget') || el.classList.contains('clickAndStickable') || el.classList.contains('complexDroppable')) {
-    const wordBox = (el.ownerDocument || doc).querySelector('.wordBox') as HTMLElement | null;
+    const wordBox =
+      (el.closest('.itemBasedItem, .mm_interactive, .block')?.querySelector('.wordBox') as HTMLElement | null) ||
+      ((el.ownerDocument || doc).querySelector('.wordBox') as HTMLElement | null);
     if (wordBox) {
       return placeWordInGap(el, wordBox, approvedAnswer);
     }
@@ -1022,18 +1038,25 @@ export async function fillAnyElement(doc: Document, el: HTMLElement, approvedAns
     return true;
   }
 
-  // If no input opened, this was a regular clickable choice/chip button
+  // If this was a locating click-to-edit gap and no input opened, report failure instead of pretending it succeeded
+  if (el.closest('.locating')) {
+    console.warn('[StudyPilot] Locating popup input did not open for element:', el);
+    return false;
+  }
+
+  // Otherwise this was a regular clickable choice/chip button (e.g. Macmillan radio chip)
   flashHighlight(el);
   return true;
 }
 
 function clickElement(el: HTMLElement) {
-  el.focus();
+  el.focus?.();
+  const view = (el.ownerDocument?.defaultView || window) as any;
   const rect = el.getBoundingClientRect();
   const eventInit = {
     bubbles: true,
     cancelable: true,
-    view: window,
+    view,
     clientX: rect.left + rect.width / 2,
     clientY: rect.top + rect.height / 2,
   };
@@ -1042,18 +1065,8 @@ function clickElement(el: HTMLElement) {
   el.dispatchEvent(new MouseEvent('mousedown', eventInit));
   el.dispatchEvent(new PointerEvent('pointerup', eventInit));
   el.dispatchEvent(new MouseEvent('mouseup', eventInit));
+  // Single click() so toggle controls (checkboxes, selectmenu buttons, locating popups) do not immediately toggle back off
   el.click();
-  el.dispatchEvent(new MouseEvent('click', eventInit));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-
-  // Also trigger click on inner <span> if present (e.g. <a class="okButton"><span>Ok</span></a>)
-  const innerSpan = el.querySelector('span');
-  if (innerSpan) {
-    innerSpan.dispatchEvent(new MouseEvent('mousedown', eventInit));
-    innerSpan.dispatchEvent(new MouseEvent('mouseup', eventInit));
-    innerSpan.click();
-    innerSpan.dispatchEvent(new MouseEvent('click', eventInit));
-  }
 }
 
 function setNativeValue(element: HTMLInputElement | HTMLTextAreaElement, value: string) {
@@ -1073,21 +1086,29 @@ function setNativeValue(element: HTMLInputElement | HTMLTextAreaElement, value: 
     element.value = value;
   }
 
-  // Also directly set property and attribute to ensure Macmillan reads it
-  element.value = value;
+  // Also directly set attribute so DOM-inspecting handlers see the updated value
   element.setAttribute('value', value);
 
-  // Dispatch full event sequence expected by Macmillan markedTextInput / jQuery / Angular
+  const lastChar = value.slice(-1) || 'a';
+  const keyInit = { key: lastChar, bubbles: true, cancelable: true, view: win as any };
+
+  // Dispatch full event sequence expected by Macmillan markedTextInput / typein / jQuery / React / Angular
   element.dispatchEvent(new Event('focus', { bubbles: true }));
-  element.dispatchEvent(new KeyboardEvent('keydown', { key: value.slice(-1) || 'a', bubbles: true }));
-  element.dispatchEvent(new KeyboardEvent('keypress', { key: value.slice(-1) || 'a', bubbles: true }));
-  element.dispatchEvent(new Event('input', { bubbles: true }));
-  element.dispatchEvent(new KeyboardEvent('keyup', { key: value.slice(-1) || 'a', bubbles: true }));
-  element.dispatchEvent(new Event('change', { bubbles: true }));
+  element.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+  element.dispatchEvent(new KeyboardEvent('keypress', keyInit));
+  try {
+    element.dispatchEvent(new InputEvent('beforeinput', { data: value, inputType: 'insertText', bubbles: true, cancelable: true }));
+    element.dispatchEvent(new InputEvent('input', { data: value, inputType: 'insertText', bubbles: true }));
+  } catch {
+    element.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+  }
+  element.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+  element.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
 
   // Re-verify value wasn't wiped by a reset handler
   if (element.value !== value) {
-    element.value = value;
+    if (valueSetter) valueSetter.call(element, value);
+    else element.value = value;
   }
 }
 

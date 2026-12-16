@@ -11,7 +11,10 @@ export type ActionType =
   | 'INSPECT_PAGE'
   | 'SNAPSHOT_PAGE'
   | 'CLICK_NEXT'
-  | 'GET_ACTIVITY_ID';
+  | 'GET_ACTIVITY_ID'
+  | 'TRIGGER_QUICK_SOLVE'
+  | 'START_PICK_NEXT_BUTTON'
+  | 'SAVE_NEXT_SELECTOR';
 
 export interface BaseMessage {
   action: ActionType;
@@ -58,6 +61,19 @@ export interface GetActivityIdMessage extends BaseMessage {
   action: 'GET_ACTIVITY_ID';
 }
 
+export interface TriggerQuickSolveMessage extends BaseMessage {
+  action: 'TRIGGER_QUICK_SOLVE';
+}
+
+export interface StartPickNextButtonMessage extends BaseMessage {
+  action: 'START_PICK_NEXT_BUTTON';
+}
+
+export interface SaveNextSelectorMessage extends BaseMessage {
+  action: 'SAVE_NEXT_SELECTOR';
+  selector: string;
+}
+
 export type ExtensionRequestMessage =
   | DetectPlatformMessage
   | ScanQuestionsMessage
@@ -67,7 +83,9 @@ export type ExtensionRequestMessage =
   | InspectPageMessage
   | SnapshotPageMessage
   | ClickNextMessage
-  | GetActivityIdMessage;
+  | GetActivityIdMessage
+  | TriggerQuickSolveMessage
+  | StartPickNextButtonMessage;
 
 export interface DetectPlatformResponse {
   success: boolean;

@@ -19,6 +19,7 @@ export interface FloatingUiOptions {
 
 export interface FloatingUi {
   host: HTMLElement;
+  quickSolve(): void;
   destroy(): void;
 }
 
@@ -74,7 +75,9 @@ export function mountFloatingUi(options: FloatingUiOptions): FloatingUi {
   let seriesRunning = false;
   let stopping = false;
   let open = false;
-  let status: { text: string; tone: Tone } = { text: 'Ready. "Quick Solve" scans the page, solves it and fills in the answers.', tone: 'idle' };
+  let needsApiKey = false;
+  let keyProvider: 'gemini' | 'openai' | 'anthropic' = 'gemini';
+  let status: { text: string; tone: Tone } = { text: 'Ready. "Quick Solve" (Alt+S) scans the page, solves it and fills in the answers.', tone: 'idle' };
   let fastLabel: string | null = null;
   let labelTimer: ReturnType<typeof setTimeout> | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -113,6 +116,26 @@ export function mountFloatingUi(options: FloatingUiOptions): FloatingUi {
   const statusText = el('span');
   statusBar.append(spinner, statusText);
 
+  // One-step inline API key setup shown only when the user clicks Solve without a key configured
+  const keyBox = el('div', 'sp-keybox');
+  keyBox.hidden = true;
+  const keyHead = el('div', 'sp-keybox-head');
+  const keyTitle = el('span', undefined, 'Quick setup: paste your API key');
+  const keyLink = el('a', 'sp-keybox-link', 'Get free Gemini key ↗');
+  keyLink.href = 'https://aistudio.google.com/apikey';
+  keyLink.target = '_blank';
+  keyLink.rel = 'noopener noreferrer';
+  keyHead.append(keyTitle, keyLink);
+  const keyRow = el('div', 'sp-keybox-row');
+  const keyInput = el('input', 'sp-keybox-input');
+  keyInput.type = 'password';
+  keyInput.placeholder = 'AIzaSy...';
+  keyInput.setAttribute('aria-label', 'API key');
+  const keySaveBtn = el('button', 'sp-btn sp-keybox-save', 'Save & Solve');
+  keySaveBtn.type = 'button';
+  keyRow.append(keyInput, keySaveBtn);
+  keyBox.append(keyHead, keyRow);
+
   const list = el('ol', 'sp-list');
 
   const actions = el('div', 'sp-actions');
@@ -124,6 +147,10 @@ export function mountFloatingUi(options: FloatingUiOptions): FloatingUi {
     actionButtons[act] = b;
     actions.appendChild(b);
   }
+  const retryFailedBtn = el('button', 'sp-btn sp-btn-retry', 'Retry failed');
+  retryFailedBtn.type = 'button';
+  retryFailedBtn.hidden = true;
+  actions.appendChild(retryFailedBtn);
   // Optional mode, kept apart from the one-click solve: solve, press Next, continue
   const seriesBox = el('div', 'sp-series');
   seriesBox.appendChild(el('div', 'sp-series-title', 'Auto-advance'));
@@ -164,7 +191,7 @@ export function mountFloatingUi(options: FloatingUiOptions): FloatingUi {
   stopBtn.hidden = true;
   seriesBox.append(seriesRow, confirmBox, stopBtn);
 
-  panel.append(head, statusBar, list, actions, seriesBox);
+  panel.append(head, statusBar, keyBox, list, actions, seriesBox);
 
   const dock = el('div', 'sp-dock');
   const fast = el('button', 'sp-fast');
@@ -232,6 +259,26 @@ export function mountFloatingUi(options: FloatingUiOptions): FloatingUi {
     fast.disabled = busy;
     fastText.textContent = fastLabel ?? 'Quick Solve';
     for (const b of Object.values(actionButtons)) b.disabled = busy;
+    const failedCount = items.filter((i) => i.status === 'failed').length;
+    retryFailedBtn.hidden = failedCount === 0 || !session;
+    retryFailedBtn.disabled = busy;
+    retryFailedBtn.textContent = `Retry failed (${failedCount})`;
+    keyBox.hidden = !needsApiKey;
+    keyInput.disabled = busy;
+    keySaveBtn.disabled = busy;
+    if (keyProvider === 'openai') {
+      keyLink.textContent = 'Get OpenAI key ↗';
+      keyLink.href = 'https://platform.openai.com/api-keys';
+      keyInput.placeholder = 'sk-proj-...';
+    } else if (keyProvider === 'anthropic') {
+      keyLink.textContent = 'Get Anthropic key ↗';
+      keyLink.href = 'https://console.anthropic.com/settings/keys';
+      keyInput.placeholder = 'sk-ant-...';
+    } else {
+      keyLink.textContent = 'Get free Gemini key ↗';
+      keyLink.href = 'https://aistudio.google.com/apikey';
+      keyInput.placeholder = 'AIzaSy...';
+    }
     seriesStart.disabled = busy;
     maxInput.disabled = busy;
     delayInput.disabled = busy;
@@ -267,6 +314,13 @@ export function mountFloatingUi(options: FloatingUiOptions): FloatingUi {
 
   function applyProgress(progress: Progress) {
     if (progress.items) items = progress.items;
+    if (progress.needsApiKey) {
+      needsApiKey = true;
+      keyProvider = progress.providerId ?? 'gemini';
+      open = true;
+    } else if (progress.stage === 'solve' || progress.stage === 'fill' || progress.stage === 'done') {
+      needsApiKey = false;
+    }
 
     if (progress.series?.finished) {
       const ok = progress.stage === 'done';
@@ -357,11 +411,31 @@ export function mountFloatingUi(options: FloatingUiOptions): FloatingUi {
     return null;
   }
 
-  // ---- events ----
-  fast.addEventListener('click', () => {
+  const triggerQuickSolve = () => {
     open = false;
     toastVisible = false;
     run({ cmd: 'autopilot' });
+  };
+
+  // ---- events ----
+  fast.addEventListener('click', triggerQuickSolve);
+  keySaveBtn.addEventListener('click', () => {
+    const val = keyInput.value.trim();
+    if (!val || busy) return;
+    needsApiKey = false;
+    keyInput.value = '';
+    run({ cmd: 'save_key', apiKey: val, providerId: keyProvider });
+  });
+  keyInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      keySaveBtn.click();
+    }
+  });
+  retryFailedBtn.addEventListener('click', () => {
+    const s = needSession();
+    const failedIds = items.filter((i) => i.status === 'failed').map((i) => i.id);
+    if (s && failedIds.length > 0) run({ cmd: 'retry_failed', session: s, failedIds });
   });
   toggle.addEventListener('click', () => {
     open = !open;
@@ -426,6 +500,7 @@ export function mountFloatingUi(options: FloatingUiOptions): FloatingUi {
 
   return {
     host,
+    quickSolve: triggerQuickSolve,
     destroy() {
       clearTimeout(labelTimer);
       clearTimeout(toastTimer);

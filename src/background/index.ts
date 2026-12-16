@@ -2,12 +2,31 @@ import { rcfSelectInMainWorld } from '../page/rcf-select';
 import { chromeDeps } from './chrome-deps';
 import { UiCommand, handleUiCommand } from '../core/ui-commands';
 import { SeriesControl } from '../core/series';
+import { loadSettings, saveSettings } from '../storage/settings';
 
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === 'install') {
     console.log('[StudyPilot] Extension installed successfully.');
+    // Open the quick-start settings page once on first install so new users can paste a free Gemini key right away
+    chrome.tabs.create({ url: chrome.runtime.getURL('index.html?onboarding=1') }).catch(() => {});
   } else if (details.reason === 'update') {
     console.log('[StudyPilot] Extension updated to version:', chrome.runtime.getManifest().version);
+  }
+});
+
+// Keyboard shortcut (Alt+S by default): trigger Quick Solve directly on the active tab
+chrome.commands?.onCommand.addListener(async (command) => {
+  if (command !== 'quick-solve') return;
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) return;
+  try {
+    await chrome.tabs.sendMessage(tab.id, { action: 'TRIGGER_QUICK_SOLVE' }, { frameId: 0 });
+  } catch {
+    // Content script wasn't loaded yet (e.g. tab open before install): inject and retry once
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, files: ['content.js'] });
+      await chrome.tabs.sendMessage(tab.id, { action: 'TRIGGER_QUICK_SOLVE' }, { frameId: 0 });
+    } catch {}
   }
 });
 
@@ -24,7 +43,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender.tab?.id;
     if (tabId === undefined) {
       sendResponse({ success: false, error: 'No sender tab.' });
-      return false;
+      if (message.action === 'SAVE_NEXT_SELECTOR') {
+    loadSettings()
+      .then((settings) => saveSettings({ ...settings, nextButtonSelector: String(message.selector || '') }))
+      .then(() => sendResponse({ success: true }))
+      .catch((err) => sendResponse({ success: false, error: String(err) }));
+    return true;
+  }
+  return false;
     }
     chrome.scripting
       .executeScript({
@@ -34,6 +60,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         func: rcfSelectInMainWorld,
       })
       .then((res) => sendResponse({ success: !!res[0]?.result?.ok, detail: res[0]?.result }))
+      .catch((err) => sendResponse({ success: false, error: String(err) }));
+    return true;
+  }
+  if (message.action === 'SAVE_NEXT_SELECTOR') {
+    loadSettings()
+      .then((settings) => saveSettings({ ...settings, nextButtonSelector: String(message.selector || '') }))
+      .then(() => sendResponse({ success: true }))
       .catch((err) => sendResponse({ success: false, error: String(err) }));
     return true;
   }

@@ -25,16 +25,27 @@ export function getUniqueCssSelector(el: Element): string {
     return `#${CSS.escape(el.id)}`;
   }
 
-  // 3. Unique name attribute for inputs
+  // 3. Unique name attribute for inputs (disambiguate radio/checkbox groups that share a name)
   const name = el.getAttribute('name');
   if (name && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA')) {
-    return `${el.tagName.toLowerCase()}[name="${CSS.escape(name)}"]`;
+    const byName = `${el.tagName.toLowerCase()}[name="${CSS.escape(name)}"]`;
+    const root = el.ownerDocument;
+    if (!root || root.querySelectorAll(byName).length === 1) {
+      return byName;
+    }
+    const val = el.getAttribute('value');
+    if (val !== null) {
+      const byNameVal = `${byName}[value="${CSS.escape(val)}"]`;
+      if (root.querySelectorAll(byNameVal).length === 1) {
+        return byNameVal;
+      }
+    }
   }
 
   const parts: string[] = [];
   let curr: Element | null = el;
 
-  while (curr && curr.nodeType === Node.ELEMENT_NODE) {
+  while (curr && curr.nodeType === 1) {
     let selector = curr.nodeName.toLowerCase();
     const currRcfid = curr.getAttribute('data-rcfid');
     if (currRcfid) {
@@ -91,6 +102,8 @@ export function cleanText(text: string | null | undefined): string {
 }
 
 function findLabelForElement(inputEl: HTMLElement): string {
+  const ownerDoc = inputEl.ownerDocument || document;
+
   // 1. Check aria-label
   const ariaLabel = inputEl.getAttribute('aria-label');
   if (ariaLabel) return cleanText(ariaLabel);
@@ -98,13 +111,13 @@ function findLabelForElement(inputEl: HTMLElement): string {
   // 2. Check aria-labelledby
   const ariaLabelledby = inputEl.getAttribute('aria-labelledby');
   if (ariaLabelledby) {
-    const lbl = document.getElementById(ariaLabelledby);
+    const lbl = ownerDoc.getElementById(ariaLabelledby);
     if (lbl) return cleanText(lbl.textContent);
   }
 
   // 3. Check <label for="id">
   if (inputEl.id) {
-    const label = document.querySelector(`label[for="${CSS.escape(inputEl.id)}"]`);
+    const label = ownerDoc.querySelector(`label[for="${CSS.escape(inputEl.id)}"]`);
     if (label) return cleanText(label.textContent);
   }
 
@@ -146,10 +159,11 @@ export function queryAllDeep(root: Document | Element | ShadowRoot, selector: st
     if (el.shadowRoot) {
       results.push(...queryAllDeep(el.shadowRoot, selector));
     }
-    if (el instanceof HTMLIFrameElement) {
+    if ((el.tagName || '').toUpperCase() === 'IFRAME') {
       try {
-        if (el.contentDocument && el.contentDocument.body) {
-          results.push(...queryAllDeep(el.contentDocument, selector));
+        const frame = el as HTMLIFrameElement;
+        if (frame.contentDocument && frame.contentDocument.body) {
+          results.push(...queryAllDeep(frame.contentDocument, selector));
         }
       } catch {
         // Cross-origin iframe
@@ -298,10 +312,96 @@ export function getLastScannerError(): string | undefined {
   return lastScannerError;
 }
 
-export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
+export interface ExtractOptions {
+  /** Transcript captured before closing a temporary captions/tapescript modal. */
+  preloadedTranscript?: string;
+}
+
+const CAPTIONS_TOGGLE_SELECTOR =
+  '.audioScriptButton, [data-plyr="rcf-captions"], button[aria-label*="transcript" i], button[aria-label*="tapescript" i], button[aria-label*="captions" i]';
+
+/**
+ * Some Macmillan listening activities only populate the transcript DOM after the learner clicks
+ * "Show captions" / `.audioScriptButton`. When a listening page has no transcript yet, click the toggle
+ * once, wait briefly for the script to appear, capture it, and toggle it back closed so the page stays tidy.
+ */
+export async function revealTranscriptIfNeeded(doc: Document, timeoutMs = 600): Promise<string | undefined> {
+  const initial = findListeningData(doc);
+  if (initial.transcript || !initial.isListening) return initial.transcript;
+
+  const toggle = doc.querySelector(CAPTIONS_TOGGLE_SELECTOR) as HTMLElement | null;
+  if (!toggle || (toggle as HTMLButtonElement).disabled) return undefined;
+
+  toggle.click();
+  let captured: string | undefined;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    captured = findListeningData(doc).transcript;
+    if (captured) break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  // Restore the page back to its original state if we opened a captions drawer/modal
+  if (captured) {
+    const closeBtn = doc.querySelector('.closeScriptButton, .scriptCloseButton') as HTMLElement | null;
+    if (closeBtn) closeBtn.click();
+    else toggle.click();
+  }
+  return captured;
+}
+
+export function extractQuestionsFromGenericDOM(doc: Document, options: ExtractOptions = {}): Question[] {
   const questions: Question[] = [];
-  const listeningData = findListeningData(doc);
+  const rawListening = findListeningData(doc);
+  const listeningData =
+    options.preloadedTranscript && !rawListening.transcript
+      ? { ...rawListening, isListening: true, transcript: options.preloadedTranscript }
+      : rawListening;
   lastScannerError = undefined;
+
+  const claimedElements = new Set<Element>();
+  const claim = (...els: Array<Element | null | undefined>) => {
+    for (const el of els) {
+      if (el) claimedElements.add(el);
+    }
+  };
+  const isClaimed = (el: Element): boolean => {
+    if (claimedElements.has(el)) return true;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      if (claimedElements.has(p)) return true;
+    }
+    return false;
+  };
+
+  const extractWordBankOptions = (wordBox: Element | null): AnswerOption[] => {
+    if (!wordBox) return [];
+    const options: AnswerOption[] = [];
+    const primary = Array.from(wordBox.querySelectorAll('.dragItem, .draggable, [data-rcfid*="drag"]')) as HTMLElement[];
+    const rawItems =
+      primary.length > 0
+        ? primary
+        : (Array.from(wordBox.querySelectorAll('span, li, div')).filter(
+            (el) => el.children.length === 0 && !el.closest('button, .itemNavigation, .feedback, .dev-feedback')
+          ) as HTMLElement[]);
+
+    rawItems.forEach((w, wIdx) => {
+      if (w.closest('button, .itemNavigation, .feedback, .dev-feedback') || w.classList.contains('count') || w.classList.contains('mark')) {
+        return;
+      }
+      const clone = w.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll('.count, .mark, .feedback, .dev-feedback, button').forEach((n) => n.remove());
+      const txt = cleanText(clone.getAttribute('data-originalvalue') || clone.textContent);
+      if (txt.length >= 1 && !options.some((o) => o.label.toLowerCase() === txt.toLowerCase())) {
+        options.push({
+          id: `wb_${wIdx}`,
+          label: txt,
+          value: txt,
+          elementSelector: getUniqueCssSelector(w),
+        });
+      }
+    });
+    return options;
+  };
 
   try {
 
@@ -336,20 +436,21 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
     '.rubric',
   ];
 
-  // 1. FIRST-CLASS MACMILLAN DROPDOWN GAP-FILL (.dropDown, select[id*="ui-id-"], [data-rcfid*="dropDown_"])
+  // 1. FIRST-CLASS MACMILLAN DROPDOWN GAP-FILL (.dropDown, [data-rcfid*="dropDown_"])
+  // Plain HTML <select> elements without a Macmillan .dropDown wrapper are left to the generic container/fallback
+  // scanners so a stray UI <select> or a mixed form (like mock/homework-mock.html) never hides other question types.
   const dropDownWrappers = Array.from(
     doc.querySelectorAll('.dropDown:not(.example), [data-rcfid*="dropDown_"]:not(.example)')
-  ).filter((el, idx, arr) => arr.indexOf(el) === idx) as HTMLElement[];
+  ).filter((el, idx, arr) => !el.closest('.example') && arr.indexOf(el) === idx) as HTMLElement[];
 
-  const macmillanSelects = dropDownWrappers.length > 0
-    ? (dropDownWrappers
-        .map((w) => (w.querySelector('select') as HTMLSelectElement | null) || (w.nextElementSibling as HTMLSelectElement | null))
-        .filter((el) => !!el && el.tagName === 'SELECT') as HTMLSelectElement[])
-    : Array.from(doc.querySelectorAll('select')).filter((s) => !s.closest('.example')) as HTMLSelectElement[];
+  const macmillanSelects = dropDownWrappers
+    .map((w) => (w.querySelector('select') as HTMLSelectElement | null) || (w.nextElementSibling as HTMLSelectElement | null))
+    .filter((el): el is HTMLSelectElement => !!el && el.tagName === 'SELECT' && !isMediaControl(el) && !el.closest('.example'));
 
   if (macmillanSelects.length > 0) {
     let dropIndex = 1;
     for (const selectEl of macmillanSelects) {
+      claim(selectEl, selectEl.closest('.dropDown, [data-rcfid*="dropDown_"]'));
       const parentSentence = (selectEl.closest('p, li, .sentence, .item, tr, div') as HTMLElement | null) || selectEl.parentElement || selectEl;
       const clone = parentSentence.cloneNode(true) as HTMLElement;
 
@@ -442,6 +543,8 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
   if (locatingContainers.length > 0) {
     let locIndex = 1;
     for (const locEl of locatingContainers) {
+      claim(locEl);
+      locEl.querySelectorAll('input, select, textarea').forEach((n) => claim(n));
       const clickTarget = (locEl.querySelector('.locatingItem') as HTMLElement | null) || locEl;
       const incorrectWordText = cleanText(clickTarget.textContent || locEl.textContent) || `Word #${locIndex}`;
       const parentSentence = (locEl.closest('p, li, .sentence, .item, tr, div') as HTMLElement | null) || locEl.parentElement || locEl;
@@ -512,14 +615,15 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
     }
   }
 
-  // 2. FIRST-CLASS MACMILLAN CUSTOM RADIO ITEM SELECT (.radioItemSelect, .radioItem, [class*="radioItemSelect"])
+  // 2. FIRST-CLASS MACMILLAN CUSTOM RADIO / CHECKBOX ITEM SELECT (.radioItemSelect, .checkboxItemSelect)
   const radioSelectGroups = queryAllDeep(
     doc,
     '.radioItemSelect, [class*="radioItemSelect"], [class*="radioGroup"], .radioSelect, .checkboxItemSelect, [class*="checkboxItemSelect"]'
-  );
-  if (radioSelectGroups.length > 0 && questions.length === 0) {
+  ).filter((g) => !g.closest('.example') && !isClaimed(g));
+  if (radioSelectGroups.length > 0) {
     let rIndex = 1;
     for (const group of radioSelectGroups) {
+      claim(group);
       const choiceItems = Array.from(
         group.querySelectorAll('.selectable, .radio, .dev-list-item, [data-rcfid*="item"]')
       ) as HTMLElement[];
@@ -594,11 +698,14 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
   // 2b. FIRST-CLASS MACMILLAN ORDERING: words to put in the correct order (a jQuery UI sortable list).
   // The markup also carries the authored order (data-origindex / data-showanswer / data-rank). That is the answer key,
   // so it is deliberately never read: the AI solves the sentence like any other question.
-  const orderingContainers = Array.from(doc.querySelectorAll('[data-rcfinteraction="ordering"]')) as HTMLElement[];
+  const orderingContainers = Array.from(doc.querySelectorAll('[data-rcfinteraction="ordering"]')).filter(
+    (c) => !c.closest('.example') && !isClaimed(c)
+  ) as HTMLElement[];
   let orderIndex = 1;
   for (const container of orderingContainers) {
     const list = container.querySelector('ul') as HTMLElement | null;
     if (!list) continue;
+    claim(container);
     const entries = Array.from(list.children).filter((node) => node.matches('li')) as HTMLElement[];
     const wordOf = (li: HTMLElement) => cleanText(li.getAttribute('data-ordervalue') || li.textContent);
     const isFixed = (li: HTMLElement) => li.classList.contains('fixed') || li.getAttribute('data-fixed') === 'y';
@@ -646,39 +753,165 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
     orderIndex++;
   }
 
-  // 2c. FIRST-CLASS MACMILLAN TYPED GAPS (markedTextInput): the learner types the missing word(s).
-  // data-longestitem (the length of the longest accepted answer) is an answer hint and is deliberately not read.
-  const typeinContainers = Array.from(doc.querySelectorAll('[data-rcfinteraction="markedTextInput"]')) as HTMLElement[];
+  // 2c. FIRST-CLASS MACMILLAN TYPED GAPS (markedTextInput, typein, typeinGroup, hybridTextInput):
+  // the learner types the missing word(s). data-longestitem is an answer hint and is deliberately not read.
+  const TYPED_GAP_SELECTOR =
+    '[data-rcfinteraction="markedTextInput"], [data-rcfinteraction="typein"], [data-rcfinteraction="hybridTextInput"], span.typein:not(.locating_popup)';
+  const rawTypeinContainers: HTMLElement[] = [];
+  const seenTypeinInputs = new Set<HTMLElement>();
+
+  const registerTypeinContainer = (container: HTMLElement, input: HTMLInputElement | HTMLTextAreaElement) => {
+    if (
+      seenTypeinInputs.has(input) ||
+      isClaimed(input) ||
+      isClaimed(container) ||
+      isMediaControl(input) ||
+      input.disabled ||
+      input.readOnly ||
+      container.classList.contains('example') ||
+      container.closest('.example, .locating, .locating_popup')
+    ) {
+      return;
+    }
+    seenTypeinInputs.add(input);
+    rawTypeinContainers.push(container);
+  };
+
+  for (const container of Array.from(doc.querySelectorAll(TYPED_GAP_SELECTOR)) as HTMLElement[]) {
+    if (container.closest('.example, .locating, .locating_popup')) continue;
+    const input = container.querySelector(
+      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="radio"]):not([type="checkbox"]), textarea'
+    ) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (input) registerTypeinContainer(container, input);
+  }
+  for (const group of Array.from(doc.querySelectorAll('[data-rcfinteraction="typeinGroup"]')) as HTMLElement[]) {
+    if (group.closest('.example, .locating, .locating_popup')) continue;
+    const inputs = Array.from(
+      group.querySelectorAll(
+        'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="radio"]):not([type="checkbox"]), textarea'
+      )
+    ) as Array<HTMLInputElement | HTMLTextAreaElement>;
+    for (const input of inputs) {
+      const holder = (input.closest('.typein, [data-rcfid]') as HTMLElement | null) || input;
+      registerTypeinContainer(holder, input);
+    }
+  }
+
+  // Reference word box for typed gap-fills ("Complete the sentences with the words in the box")
+  const hasWordBoxConsumer = !!doc.querySelector('[data-rcfinteraction="complexDroppable"], [data-rcfinteraction="itemSentenceBuilder"]');
+  const typedGapGlobalNumber = new Map<HTMLElement, number>();
+  rawTypeinContainers.forEach((c, idx) => typedGapGlobalNumber.set(c, idx + 1));
+
+  const formatTypedGapToken = (gapNode: Element, blankLabel: string): string => {
+    const prefix = cleanText(gapNode.querySelector('.prefix')?.textContent);
+    const suffix = cleanText(gapNode.querySelector('.suffix')?.textContent);
+    return ` ${prefix}${blankLabel}${suffix} `;
+  };
+
   let typeIndex = 1;
-  for (const container of typeinContainers) {
-    const input = container.querySelector('input') as HTMLInputElement | null;
+  for (const container of rawTypeinContainers) {
+    const input = (container.matches('input, textarea')
+      ? container
+      : container.querySelector(
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="radio"]):not([type="checkbox"]), textarea'
+        )) as HTMLInputElement | HTMLTextAreaElement | null;
     if (!input) continue;
 
-    const sentenceEl = (container.closest('p, li, .sentence, .item') as HTMLElement | null) || container.parentElement || container;
+    claim(container, input);
+
+    const prefixText = cleanText(container.querySelector('.prefix')?.textContent);
+    const suffixText = cleanText(container.querySelector('.suffix')?.textContent);
+
+    const sentenceEl = (container.closest('p, li, .sentence, .item, tr') as HTMLElement | null) || container.parentElement || container;
+    const passageEl = container.closest('.mm_blockText, .mm_interactive') as HTMLElement | null;
+    const gapsInSentenceOrig = rawTypeinContainers.filter((c) => sentenceEl.contains(c));
+    const gapsInPassageOrig = passageEl ? rawTypeinContainers.filter((c) => passageEl.contains(c)) : [];
+    const hasPassageMulti = !!passageEl && passageEl !== sentenceEl && gapsInPassageOrig.length > 1;
+    const isMultiGap = gapsInSentenceOrig.length > 1 || hasPassageMulti;
+
+    // Tag each gap in the original DOM temporarily with a blank number so clones stay 1:1 aligned
     const sentenceClone = sentenceEl.cloneNode(true) as HTMLElement;
-    const gapsHere = Array.from(sentenceClone.querySelectorAll('[data-rcfinteraction="markedTextInput"]'));
-    const gapNo = Array.from(sentenceEl.querySelectorAll('[data-rcfinteraction="markedTextInput"]')).indexOf(container) + 1;
-    gapsHere.forEach((gap, i) => {
-      const label = gapsHere.length > 1 ? ` [BLANK ${i + 1}] ` : ' [_____] ';
-      gap.replaceWith(sentenceClone.ownerDocument.createTextNode(label));
-    });
+    const replaceGapsInClone = (origRoot: Element, cloneRoot: Element, origGaps: HTMLElement[], useNumbering: boolean) => {
+      const origAll = Array.from(origRoot.querySelectorAll('*'));
+      const cloneAll = Array.from(cloneRoot.querySelectorAll('*'));
+      // Replace from deepest/last to first so indices stay valid
+      for (let i = origAll.length - 1; i >= 0; i--) {
+        const origNode = origAll[i];
+        const gapPos = origGaps.indexOf(origNode as HTMLElement);
+        if (gapPos === -1) continue;
+        const cloneNode = cloneAll[i];
+        if (!cloneNode || !cloneNode.parentNode) continue;
+        const blankNo = hasPassageMulti ? (typedGapGlobalNumber.get(origNode as HTMLElement) ?? gapPos + 1) : gapPos + 1;
+        const label = useNumbering ? `[BLANK ${blankNo}]` : '[_____]';
+        cloneNode.replaceWith(cloneRoot.ownerDocument.createTextNode(formatTypedGapToken(cloneNode, label)));
+      }
+    };
+
+    replaceGapsInClone(sentenceEl, sentenceClone, gapsInSentenceOrig, isMultiGap);
     sentenceClone.querySelectorAll('button, .feedback, .dev-feedback').forEach((n) => n.remove());
     const sentence = cleanText(sentenceClone.textContent).replace(/\s+([.,!?;:])/g, '$1');
 
+    const myBlankNo = hasPassageMulti
+      ? (typedGapGlobalNumber.get(container) ?? typeIndex)
+      : gapsInSentenceOrig.indexOf(container) + 1;
+
+    const hintParts: string[] = [];
+    if (isMultiGap) hintParts.push(`Answer ONLY for [BLANK ${myBlankNo}]`);
+    if (prefixText) hintParts.push(`Given prefix "${prefixText}" is already filled in — type ONLY the remaining missing letters after "${prefixText}"`);
+    if (suffixText) hintParts.push(`Given suffix "${suffixText}" is already filled in — type ONLY the missing letters before "${suffixText}"`);
+
+    const contextPieces: string[] = [];
+    const ibCtx = itemContext(container);
+    if (ibCtx) contextPieces.push(ibCtx);
+
+    // Dialogue sibling line inside the same <li>
+    const liEl = container.closest('li') as HTMLElement | null;
+    if (liEl && liEl !== sentenceEl && liEl.contains(sentenceEl)) {
+      const liClone = liEl.cloneNode(true) as HTMLElement;
+      const liGaps = rawTypeinContainers.filter((c) => liEl.contains(c));
+      replaceGapsInClone(liEl, liClone, liGaps, isMultiGap);
+      liClone.querySelectorAll('button, .feedback, .dev-feedback').forEach((n) => n.remove());
+      const liText = textByLines(liClone);
+      if (liText && liText.replace(/\n/g, ' ') !== sentence) {
+        contextPieces.push(liText);
+      }
+    } else if (passageEl && passageEl !== sentenceEl) {
+      const passageClone = passageEl.cloneNode(true) as HTMLElement;
+      replaceGapsInClone(passageEl, passageClone, gapsInPassageOrig, isMultiGap);
+      passageClone.querySelectorAll('.wordBox, button, .feedback, .dev-feedback').forEach((n) => n.remove());
+      const passageText = textByLines(passageClone);
+      if (passageText && passageText.length > sentence.length + 20 && passageText.replace(/\n/g, ' ') !== sentence) {
+        contextPieces.push(`[Full text]: ${passageText.slice(0, 3000)}`);
+      }
+    }
+
+    // Reference word box for typed exercises (when not owned by drag-drop or sentence builder)
+    if (!hasWordBoxConsumer) {
+      const nearbyWordBox =
+        (container.closest('.itemBasedItem, .mm_interactive, .block')?.querySelector('.wordBox') as HTMLElement | null) ||
+        (doc.querySelector('.wordBox') as HTMLElement | null);
+      const wbOpts = extractWordBankOptions(nearbyWordBox);
+      if (wbOpts.length > 0) {
+        contextPieces.push(`[Word bank]: ${wbOpts.map((o) => o.label).join(' / ')}`);
+      }
+    }
+
+    const fieldType: FormFieldRef['fieldType'] = input.tagName === 'TEXTAREA' ? 'textarea' : 'input';
     questions.push({
       id: `q_${typeIndex}`,
       index: typeIndex,
       type: 'fill_in_the_blank',
       promptText:
         `Complete the sentence by typing the missing word(s): "${sentence}"` +
-        (gapsHere.length > 1 ? ` (Answer ONLY for [BLANK ${gapNo}])` : ''),
-      contextText: itemContext(container),
+        (hintParts.length > 0 ? ` (${hintParts.join('; ')})` : ''),
+      contextText: contextPieces.join('\n\n') || undefined,
       fields: [
         {
           id: `field_typein_${typeIndex}`,
           selector: getUniqueCssSelector(input),
-          fieldType: 'input',
-          name: container.getAttribute('data-rcfid') || `typein_${typeIndex}`,
+          fieldType,
+          name: input.getAttribute('name') || container.getAttribute('data-rcfid') || `typein_${typeIndex}`,
+          currentValue: input.value || undefined,
           label: 'Typed answer',
         },
       ],
@@ -689,11 +922,14 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
 
   // 2d. FIRST-CLASS MACMILLAN SENTENCE BUILDER (item-based): put words from a bank into a sentence.
   // The authored order (data-origindex) is the answer key and is never read.
-  const builderContainers = Array.from(doc.querySelectorAll('[data-rcfinteraction="itemSentenceBuilder"]')) as HTMLElement[];
+  const builderContainers = Array.from(doc.querySelectorAll('[data-rcfinteraction="itemSentenceBuilder"]')).filter(
+    (c) => !c.closest('.example') && !isClaimed(c)
+  ) as HTMLElement[];
   let builderIndex = 1;
   for (const container of builderContainers) {
     const bankItems = Array.from(container.querySelectorAll('.wordBox li.dragItem, .wordBox li')) as HTMLElement[];
     if (bankItems.length < 2) continue;
+    claim(container);
     const wordOf = (li: HTMLElement) => cleanText(li.getAttribute('data-originalvalue') || li.textContent);
 
     questions.push({
@@ -724,38 +960,25 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
     builderIndex++;
   }
 
-  // 2. FIRST-CLASS MACMILLAN DRAG & DROP / CLICK-AND-STICK (.clickAndStickable, .dragTarget)
-  const wordBoxEl = doc.querySelector('.wordBox') as HTMLElement | null;
-  const wordBankOptions: AnswerOption[] = [];
-  if (wordBoxEl) {
-    const wordItems = Array.from(
-      wordBoxEl.querySelectorAll('.draggable, .dragItem, [data-rcfid*="drag"], span, li, div')
-    ).filter(
-      (el) => el.children.length === 0 && el.textContent && el.textContent.trim().length > 1 && !el.classList.contains('count')
-    ) as HTMLElement[];
+  // 2e. FIRST-CLASS MACMILLAN DRAG & DROP / CLICK-AND-STICK (.clickAndStickable, .dragTarget)
+  const fallbackWordBoxEl = doc.querySelector('.wordBox') as HTMLElement | null;
 
-    wordItems.forEach((w, wIdx) => {
-      const txt = cleanText(w.textContent);
-      if (txt && !wordBankOptions.some((o) => o.label.toLowerCase() === txt.toLowerCase())) {
-        wordBankOptions.push({
-          id: `wb_${wIdx}`,
-          label: txt,
-          value: txt,
-          elementSelector: getUniqueCssSelector(w),
-        });
-      }
-    });
-  }
-
-  // Find exactly the 7 primary droppable gap spans (ignore duplicate dragTarget wrappers)
+  // Find primary droppable gap spans (ignore duplicate dragTarget wrappers and examples)
   const GAP = '[data-rcfinteraction="complexDroppable"]';
   // The id of a gap is complexDroppable_3 on some activities and cd_3 on others: only its number matters
   const gapNumber = (node: Element) => (node.getAttribute('data-rcfid') || '').match(/(\d+)$/)?.[1] ?? '';
-  const droppableGaps = Array.from(doc.querySelectorAll(GAP)).filter((el) => !el.classList.contains('wordBox')) as HTMLElement[];
+  const droppableGaps = Array.from(doc.querySelectorAll(GAP)).filter(
+    (el) => !el.classList.contains('wordBox') && !el.closest('.example') && !isClaimed(el)
+  ) as HTMLElement[];
 
-  if (droppableGaps.length > 0 && questions.length === 0) {
+  if (droppableGaps.length > 0) {
     let dIndex = 1;
     for (const gapEl of droppableGaps) {
+      claim(gapEl);
+      const wordBoxEl =
+        (gapEl.closest('.itemBasedItem, .mm_interactive, .block')?.querySelector('.wordBox') as HTMLElement | null) ||
+        fallbackWordBoxEl;
+      const wordBankOptions = extractWordBankOptions(wordBoxEl);
       const parentSentence = (gapEl.closest('p, li, .sentence, .item, tr, div') as HTMLElement | null) || gapEl.parentElement || gapEl;
       const clone = parentSentence.cloneNode(true) as HTMLElement;
       // When one sentence holds several gaps, number them so each question is distinguishable
@@ -823,25 +1046,52 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
     }
   }
 
-  const matchedContainers = queryAllDeep(doc, containerSelectors.join(','));
+  const rawMatchedContainers = queryAllDeep(doc, containerSelectors.join(','));
+  // Drop outer wrapper containers that contain a more specific matched container to prevent duplicate questions
+  const matchedContainers = rawMatchedContainers.filter(
+    (c) => !rawMatchedContainers.some((other) => other !== c && c.contains(other))
+  );
 
-  if (matchedContainers.length > 0 && questions.length === 0) {
+  if (matchedContainers.length > 0) {
     let index = 1;
     for (const container of matchedContainers) {
-      // Check if container has multiple text inputs (e.g. blog post gap-fill with 8 blanks)
+      if (container.closest('.example')) continue;
+      // Check if container has multiple unclaimed inputs (e.g. blog post gap-fill with 8 blanks)
       const innerInputs = (Array.from(
         container.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea')
-      ) as HTMLElement[]).filter((i) => !isMediaControl(i));
+      ) as HTMLElement[]).filter((i) => !isMediaControl(i) && !isClaimed(i) && !i.closest('.example'));
 
-      // If container has multiple text inputs and NOT a single radio group, treat EACH input as an individual question!
-      const isRadioGroup = innerInputs.length > 0 && innerInputs.every((i) => i instanceof HTMLInputElement && i.type === 'radio');
+      if (innerInputs.length === 0) continue;
 
-      if (innerInputs.length > 1 && !isRadioGroup) {
+      const isRadioGroup = innerInputs.every((i) => i.tagName === 'INPUT' && (i as HTMLInputElement).type === 'radio');
+      const isCheckboxGroup = innerInputs.every((i) => i.tagName === 'INPUT' && (i as HTMLInputElement).type === 'checkbox');
+
+      if (innerInputs.length > 1 && !isRadioGroup && !isCheckboxGroup) {
+        const containerCloneForCtx = container.cloneNode(true) as HTMLElement;
+        containerCloneForCtx
+          .querySelectorAll('button, a.okButton, a.cancelButton, .locating_popup, .textControls, .feedback, .dev-feedback, [style*="display: none"]')
+          .forEach((n) => n.remove());
+
         for (const inputEl of innerInputs) {
+          claim(inputEl);
           const parentSentence = (inputEl.closest('p, li, .sentence, .item, tr, div') as HTMLElement | null) || container;
+          const inputsInSentence = innerInputs.filter((i) => parentSentence.contains(i));
+          const isMultiInSentence = inputsInSentence.length > 1;
+          const mySentenceIdx = inputsInSentence.indexOf(inputEl) + 1;
+
           const clone = parentSentence.cloneNode(true) as HTMLElement;
-          
-          // Replace all input, select, dropdown wrappers with blank placeholder [_____] in the prompt
+          if (isMultiInSentence) {
+            const origAll = Array.from(parentSentence.querySelectorAll('*'));
+            const cloneAll = Array.from(clone.querySelectorAll('*'));
+            for (let i = origAll.length - 1; i >= 0; i--) {
+              const pos = inputsInSentence.indexOf(origAll[i] as HTMLElement);
+              if (pos !== -1 && cloneAll[i]?.parentNode) {
+                cloneAll[i].replaceWith(clone.ownerDocument.createTextNode(` [BLANK ${pos + 1}] `));
+              }
+            }
+          }
+
+          // Replace remaining inputs, selects, dropdown wrappers with blank placeholder [_____] in the prompt
           clone.querySelectorAll('.ui-selectmenu-button, .ui-selectmenu-menu, .dropDown, select, input, textarea, .markable').forEach((n) => {
             const placeholder = clone.ownerDocument.createTextNode(' [_____] ');
             n.replaceWith(placeholder);
@@ -851,8 +1101,10 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
           ).forEach((n) => n.remove());
 
           let promptText = cleanText(clone.textContent) || `Sentence #${index}`;
-          // Compress multiple blanks if any
-          promptText = promptText.replace(/(\[\s*_____\s*\]\s*)+/g, '[_____] ');
+          promptText = promptText.replace(/(\[\s*_____\s*\]\s*)+/g, '[_____] ').replace(/\s+([.,!?;:])/g, '$1');
+          if (isMultiInSentence) {
+            promptText += ` (Answer ONLY for [BLANK ${mySentenceIdx}])`;
+          }
 
           let options: AnswerOption[] | undefined = undefined;
           let fieldType: FormFieldRef['fieldType'] = 'input';
@@ -863,14 +1115,18 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
             fieldType = 'select';
             qType = 'dropdown';
             const selectEl = inputEl as HTMLSelectElement;
-            const validOptions = Array.from(selectEl.options).filter((o) => o.text && o.text.trim().length > 0);
+            const validOptions = Array.from(selectEl.options).filter(
+              (o) => o.text && o.text.trim().length > 0 && !(o.value === '' && /^-*\s*select/i.test(o.text.trim())) && !o.text.includes('---')
+            );
             if (validOptions.length > 0) {
               options = validOptions.map((opt, optIdx) => ({
                 id: `opt_${index}_${optIdx}`,
                 label: cleanText(opt.text),
-                value: opt.value || opt.text,
+                value: opt.value || cleanText(opt.text),
               }));
             }
+          } else if (tag === 'TEXTAREA') {
+            fieldType = 'textarea';
           }
 
           const fieldRef: FormFieldRef = {
@@ -897,7 +1153,8 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
           index++;
         }
       } else {
-        const q = parseContainerIntoQuestion(container, index, doc);
+        innerInputs.forEach((i) => claim(i));
+        const q = parseContainerIntoQuestion(container, index, doc, innerInputs);
         if (q && (q.fields.length > 0 || (q.options && q.options.length > 0))) {
           questions.push(q);
           index++;
@@ -910,18 +1167,23 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
   if (questions.length === 0) {
     const interactiveElements = queryAllDeep(
       doc,
-      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea, [contenteditable="true"], [role="textbox"], [role="radio"], [class*="blank-input"], [class*="gap-input"]'
-    ).filter((el) => !isMediaControl(el));
+      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea, [contenteditable="true"], [role="textbox"], [role="radio"], [role="checkbox"], [class*="blank-input"], [class*="gap-input"]'
+    ).filter((el) => !isMediaControl(el) && !isClaimed(el) && !el.closest('.example'));
 
-    // Group radio buttons by name
+    // Group radio buttons and checkboxes by name
     const radioGroups = new Map<string, HTMLElement[]>();
+    const checkboxGroups = new Map<string, HTMLElement[]>();
     const standaloneFields: HTMLElement[] = [];
 
     for (const el of interactiveElements) {
-      if ((el instanceof HTMLInputElement && el.type === 'radio') || el.getAttribute('role') === 'radio') {
+      if ((el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'radio') || el.getAttribute('role') === 'radio') {
         const name = (el as HTMLInputElement).name || el.getAttribute('data-group') || 'unnamed_radio';
         if (!radioGroups.has(name)) radioGroups.set(name, []);
         radioGroups.get(name)!.push(el);
+      } else if ((el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'checkbox') || el.getAttribute('role') === 'checkbox') {
+        const name = (el as HTMLInputElement).name || el.getAttribute('data-group') || 'unnamed_checkbox';
+        if (!checkboxGroups.has(name)) checkboxGroups.set(name, []);
+        checkboxGroups.get(name)!.push(el);
       } else {
         standaloneFields.push(el);
       }
@@ -967,27 +1229,65 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
       index++;
     }
 
+    // Process checkbox groups (Multiple Select)
+    for (const [name, checkboxes] of checkboxGroups.entries()) {
+      const firstBox = checkboxes[0];
+      const parentBlock = (firstBox.closest('form, fieldset, div, section') as HTMLElement | null) || doc.body;
+      const promptText = findPromptForElements(checkboxes, parentBlock);
+
+      const options: AnswerOption[] = checkboxes.map((cb, i) => {
+        const optLabel = findLabelForElement(cb) || (cb as HTMLInputElement).value || `Option ${i + 1}`;
+        return {
+          id: `opt_${index}_${i}`,
+          label: optLabel,
+          value: (cb as HTMLInputElement).value || optLabel,
+          elementSelector: getUniqueCssSelector(cb),
+        };
+      });
+
+      const fields: FormFieldRef[] = checkboxes.map((cb, i) => ({
+        id: `field_${index}_${i}`,
+        selector: getUniqueCssSelector(cb),
+        fieldType: 'checkbox',
+        name,
+        currentValue: (cb as HTMLInputElement).checked ? (cb as HTMLInputElement).value : undefined,
+        label: options[i]?.label,
+      }));
+
+      questions.push({
+        id: `q_${index}`,
+        index,
+        type: 'multiple_select',
+        promptText: promptText || `Question ${index}`,
+        options,
+        fields,
+      });
+      index++;
+    }
+
     // Process standalone inputs / selects / textareas
     for (const el of standaloneFields) {
+      const tag = (el.tagName || '').toUpperCase();
       const fieldType =
-        el instanceof HTMLSelectElement
+        tag === 'SELECT'
           ? 'select'
-          : el instanceof HTMLTextAreaElement
+          : tag === 'TEXTAREA'
           ? 'textarea'
           : 'input';
 
       const label = findLabelForElement(el);
-      const parentBlock = (el.closest('div, section, p, li') as HTMLElement | null) || doc.body;
+      const parentBlock = (el.closest('p, li, div, section') as HTMLElement | null) || doc.body;
       const prompt = findPromptForElements([el], parentBlock) || label || `Question ${index}`;
 
       let options: AnswerOption[] | undefined;
-      if (el instanceof HTMLSelectElement) {
-        options = Array.from(el.options)
-          .filter((opt) => opt.value !== '' || opt.text !== '-- Select --')
+      if (tag === 'SELECT') {
+        const selectEl = el as HTMLSelectElement;
+        options = Array.from(selectEl.options)
+          .filter((opt) => opt.text && opt.text.trim().length > 0 && !(opt.value === '' && /^-*\s*select/i.test(opt.text.trim())) && !opt.text.includes('---'))
           .map((opt, i) => ({
             id: `opt_${index}_${i}`,
             label: cleanText(opt.text),
-            value: opt.value || opt.text,
+            value: opt.value || cleanText(opt.text),
           }));
       }
 
@@ -1023,11 +1323,15 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
 
   // Blocks run one kind after the other, but learners (and the panel) expect the page's own order
   const elementOf = (q: Question) => {
+    const sel = q.fields[0]?.selector;
+    if (!sel) return null;
     try {
-      return q.fields[0]?.selector ? doc.querySelector(q.fields[0].selector) : null;
+      const direct = doc.querySelector(sel);
+      if (direct) return direct;
     } catch {
       return null;
     }
+    return queryAllDeep(doc, sel)[0] ?? null;
   };
   const located = questions.map((q) => ({ q, el: elementOf(q) }));
   if (located.length > 1 && located.every((entry) => entry.el)) {
@@ -1093,68 +1397,87 @@ export function extractQuestionsFromGenericDOM(doc: Document): Question[] {
 function parseContainerIntoQuestion(
   container: HTMLElement,
   index: number,
-  _doc: Document
+  _doc: Document,
+  preFilteredInputs?: HTMLElement[]
 ): Question | null {
-  // Find prompt inside container (e.g. .prompt, .question-text, h3, h4, legend, p)
-  const promptEl =
-    container.querySelector('.prompt, .question-text, .exercise-prompt, legend, h3, h4, .title, p') ||
-    container;
-
-  let promptText = '';
-  if (promptEl) {
-    const clone = promptEl.cloneNode(true) as HTMLElement;
-    // Strip all inputs, buttons, modal popups, and controls so their UI text doesn't contaminate the sentence
-    clone.querySelectorAll(
-      'input, select, textarea, button, a.okButton, a.cancelButton, .locating_popup, .textControls, .options, [style*="display: none"]'
-    ).forEach((n) => n.remove());
-    promptText = cleanText(clone.textContent);
-  }
-
-  const inputs = (Array.from(
-    container.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea')
-  ) as HTMLElement[]).filter((i) => !isMediaControl(i));
+  const inputs =
+    preFilteredInputs ??
+    (Array.from(
+      container.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea')
+    ) as HTMLElement[]).filter((i) => !isMediaControl(i));
 
   const fields: FormFieldRef[] = [];
   const options: AnswerOption[] = [];
 
-  // Check if inputs are radio buttons
-  const isRadioGroup = inputs.length > 0 && inputs.every((i) => i instanceof HTMLInputElement && i.type === 'radio');
+  // Check if inputs are radio or checkbox groups
+  const isRadioGroup = inputs.length > 0 && inputs.every((i) => i.tagName === 'INPUT' && (i as HTMLInputElement).type === 'radio');
+  const isCheckboxGroup = inputs.length > 0 && inputs.every((i) => i.tagName === 'INPUT' && (i as HTMLInputElement).type === 'checkbox');
 
-  if (isRadioGroup) {
+  // Build prompt: combine title/heading and sentence text, keeping [_____] placeholders where inline inputs live
+  const titleEl = container.querySelector('.question-title, .prompt, .question-text, .exercise-prompt, legend, h3, h4, .title');
+  const sentenceEl = container.querySelector('.blank-sentence, p');
+  const formatPromptNode = (node: Element, keepBlanks: boolean): string => {
+    const clone = node.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('button, a.okButton, a.cancelButton, .locating_popup, .textControls, .options, .radio-group, [style*="display: none"]').forEach((n) => n.remove());
+    if (keepBlanks) {
+      clone.querySelectorAll('input, select, textarea').forEach((n) => {
+        n.replaceWith(clone.ownerDocument.createTextNode(' [_____] '));
+      });
+    } else {
+      clone.querySelectorAll('input, select, textarea').forEach((n) => n.remove());
+    }
+    return cleanText(clone.textContent).replace(/(\[\s*_____\s*\]\s*)+/g, '[_____] ').replace(/\s+([.,!?;:])/g, '$1');
+  };
+
+  const keepInlineBlanks = !isRadioGroup && !isCheckboxGroup;
+  const promptParts: string[] = [];
+  if (titleEl) {
+    const t = formatPromptNode(titleEl, keepInlineBlanks);
+    if (t) promptParts.push(t);
+  }
+  if (sentenceEl && sentenceEl !== titleEl && (!titleEl || !titleEl.contains(sentenceEl))) {
+    const s = formatPromptNode(sentenceEl, keepInlineBlanks);
+    if (s && !promptParts.includes(s)) promptParts.push(s);
+  }
+  const promptText = promptParts.length > 0 ? promptParts.join(' — ') : formatPromptNode(container, keepInlineBlanks);
+
+  if (isRadioGroup || isCheckboxGroup) {
     inputs.forEach((r, i) => {
-      const radioInput = r as HTMLInputElement;
-      const optLabel = findLabelForElement(r) || radioInput.value || `Choice ${i + 1}`;
+      const choiceInput = r as HTMLInputElement;
+      const optLabel = findLabelForElement(r) || choiceInput.value || `Choice ${i + 1}`;
       options.push({
         id: `opt_${index}_${i}`,
         label: optLabel,
-        value: radioInput.value || optLabel,
+        value: choiceInput.value || optLabel,
         elementSelector: getUniqueCssSelector(r),
       });
       fields.push({
         id: `field_${index}_${i}`,
         selector: getUniqueCssSelector(r),
-        fieldType: 'radio',
-        name: radioInput.name,
-        currentValue: radioInput.checked ? radioInput.value : undefined,
+        fieldType: isCheckboxGroup ? 'checkbox' : 'radio',
+        name: choiceInput.name,
+        currentValue: choiceInput.checked ? choiceInput.value : undefined,
         label: optLabel,
       });
     });
   } else {
     inputs.forEach((inputEl, i) => {
+      const tag = (inputEl.tagName || '').toUpperCase();
       const fieldType =
-        inputEl instanceof HTMLSelectElement
+        tag === 'SELECT'
           ? 'select'
-          : inputEl instanceof HTMLTextAreaElement
+          : tag === 'TEXTAREA'
           ? 'textarea'
           : 'input';
 
-      if (inputEl instanceof HTMLSelectElement) {
-        Array.from(inputEl.options).forEach((opt, optIdx) => {
-          if (opt.text && opt.text.trim()) {
+      if (tag === 'SELECT') {
+        const selectEl = inputEl as HTMLSelectElement;
+        Array.from(selectEl.options).forEach((opt, optIdx) => {
+          if (opt.text && opt.text.trim() && !(opt.value === '' && /^-*\s*select/i.test(opt.text.trim())) && !opt.text.includes('---')) {
             options.push({
               id: `opt_${index}_${optIdx}`,
               label: cleanText(opt.text),
-              value: opt.value || opt.text,
+              value: opt.value || cleanText(opt.text),
             });
           }
         });
